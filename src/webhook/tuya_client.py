@@ -1,10 +1,10 @@
-"""Cliente mínimo da Tuya Cloud API usando apenas a biblioteca padrão.
+"""Minimal Tuya Cloud API client using only the standard library.
 
-Assinatura oficial HMAC-SHA256 (região Western America por padrão):
-    stringToSign = METHOD + "\n" + sha256(body) + "\n\n" + path(+query ordenada)
+Official HMAC-SHA256 signature (Western America region by default):
+    stringToSign = METHOD + "\n" + sha256(body) + "\n\n" + path(+sorted query)
     sign = HMAC-SHA256(client_id + access_token + t + stringToSign, secret).upper()
 
-Endpoints usados:
+Endpoints used:
 - GET  /v1.0/token?grant_type=1                    -> access_token
 - GET  /v1.0/devices/{device_id}/status            -> status (switch_1)
 - POST /v1.0/devices/{device_id}/commands          -> {"commands": [...]}
@@ -29,7 +29,7 @@ DEFAULT_TIMEOUT_SECONDS = 5
 
 
 class TuyaError(Exception):
-    """Erro da integração Tuya. Não carrega payload, token nem credenciais."""
+    """Tuya integration error. Carries no payload, token or credentials."""
 
     def __init__(self, message: str, status_code: int | None = None) -> None:
         super().__init__(message)
@@ -61,7 +61,7 @@ class TuyaClient:
         self._token_expires_at = 0.0
 
     def get_switch_state(self) -> bool:
-        """Retorna o estado atual do switch_1 (True = ligado)."""
+        """Return the current state of switch_1 (True = on)."""
         result = self._request("GET", f"/v1.0/devices/{self.device_id}/status")
         if not isinstance(result, list):
             raise TuyaError("tuya_unexpected_status_payload")
@@ -74,24 +74,24 @@ class TuyaClient:
         raise TuyaError("tuya_switch_1_not_found")
 
     def turn_on(self) -> None:
-        """Liga o switch_1 do dispositivo."""
+        """Turn the device's switch_1 on."""
         body = {"commands": [{"code": SWITCH_CODE, "value": True}]}
         result = self._request("POST", f"/v1.0/devices/{self.device_id}/commands", body=body)
         if result is not True:
             raise TuyaError("tuya_command_rejected")
 
     def ensure_switch_on(self) -> bool:
-        """Garante que o switch_1 está ligado.
+        """Ensure switch_1 is on.
 
-        Retorna True se o dispositivo já estava ligado (nada foi enviado),
-        ou False se foi necessário enviar o comando para ligar.
+        Returns True if the device was already on (nothing was sent),
+        or False if the command to turn it on had to be sent.
         """
         if self.get_switch_state():
             return True
         self.turn_on()
         return False
 
-    # --- HTTP / assinatura ---
+    # --- HTTP / signature ---
 
     def _get_access_token(self) -> str:
         now = self._clock()
@@ -131,7 +131,7 @@ class TuyaClient:
 
             code = payload.get("code")
             if code == TOKEN_INVALID_CODE and attempt == 0:
-                # Token expirado/inválido: limpa o cache e tenta uma vez com token novo.
+                # Expired/invalid token: clear the cache and retry once with a new token.
                 self._access_token = None
                 self._token_expires_at = 0.0
                 continue
@@ -153,8 +153,8 @@ class TuyaClient:
             query = "?" + "&".join(f"{key}={params[key]}" for key in sorted(params))
         signed_path = path + query
 
-        # O corpo precisa ser serializado uma única vez: o mesmo texto vai para a
-        # assinatura (sha256) e para a requisição HTTP.
+        # The body must be serialized once: the same text goes into the
+        # signature (sha256) and into the HTTP request.
         body_str = "" if body is None else json.dumps(body)
         timestamp_ms = self._wall_clock_ms()
 

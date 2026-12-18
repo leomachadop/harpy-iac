@@ -22,7 +22,7 @@ from helpers import (
     make_update,
 )
 
-SENSITIVE_TEXT = "texto-privado-da-mensagem-42"
+SENSITIVE_TEXT = "private-message-text-42"
 
 
 def invoke(harness, event):
@@ -34,12 +34,12 @@ def body_of(response):
     return json.loads(response["body"])
 
 
-# --- Fluxo feliz e payload ---
+# --- Happy path and payload ---
 
 
 def test_valid_private_user_enqueues_versioned_payload():
     harness = make_deps()
-    update = make_update(text="bom dia", from_id=111, chat_id=555, chat_type="private", message_id=42)
+    update = make_update(text="good morning", from_id=111, chat_id=555, chat_type="private", message_id=42)
 
     response = invoke(harness, make_event(update))
 
@@ -55,7 +55,7 @@ def test_valid_private_user_enqueues_versioned_payload():
         "chat_type": "private",
         "from_id": 111,
         "message_id": 42,
-        "text": "bom dia",
+        "text": "good morning",
         "raw_update": update,
     }
 
@@ -63,7 +63,7 @@ def test_valid_private_user_enqueues_versioned_payload():
 @pytest.mark.parametrize("chat_type", ["group", "supergroup"])
 def test_group_and_supergroup_messages_use_casa_profile(chat_type):
     harness = make_deps(users={"111": "guest"})
-    update = make_update(chat_type=chat_type, chat_id=-100123, from_id=111, text="ligar pc")
+    update = make_update(chat_type=chat_type, chat_id=-100123, from_id=111, text="turn pc on")
 
     response = invoke(harness, make_event(update))
 
@@ -77,7 +77,7 @@ def test_group_and_supergroup_messages_use_casa_profile(chat_type):
 def test_private_user_with_casa_profile_keeps_casa():
     harness = make_deps(users={"111": "casa"})
 
-    invoke(harness, make_event(make_update(chat_type="private", text="oi")))
+    invoke(harness, make_event(make_update(chat_type="private", text="hi")))
 
     payload = json.loads(harness.sqs.sent[0]["MessageBody"])
     assert payload["profile"] == "casa"
@@ -95,7 +95,7 @@ def test_unknown_user_is_ignored_silently():
     assert harness.urlopen.requests == []
 
 
-# --- Validacao de origem ---
+# --- Origin validation ---
 
 
 def test_invalid_secret_returns_403_without_side_effects(caplog):
@@ -126,7 +126,7 @@ def test_missing_secret_header_returns_403():
 def test_non_ascii_secret_header_returns_403():
     harness = make_deps()
 
-    response = invoke(harness, make_event(make_update(), secret="segredo-com-acentuação"))
+    response = invoke(harness, make_event(make_update(), secret="non-ascii-secret-ç"))
 
     assert response["statusCode"] == 403
     assert harness.sqs.sent == []
@@ -145,7 +145,7 @@ def test_secret_header_lookup_is_case_insensitive():
     assert len(harness.sqs.sent) == 1
 
 
-# --- Metodo HTTP e parsing do corpo ---
+# --- HTTP method and body parsing ---
 
 
 @pytest.mark.parametrize("method", ["GET", "PUT", "OPTIONS"])
@@ -191,7 +191,7 @@ def test_json_array_body_returns_200_without_side_effects():
 def test_base64_encoded_body_is_processed():
     harness = make_deps()
 
-    response = invoke(harness, make_event(make_update(text="oi"), is_base64=True))
+    response = invoke(harness, make_event(make_update(text="hi"), is_base64=True))
 
     assert response["statusCode"] == 200
     assert len(harness.sqs.sent) == 1
@@ -206,7 +206,7 @@ def test_invalid_base64_body_returns_200_without_side_effects():
     assert harness.sqs.sent == []
 
 
-# --- Filtro de mensagem ---
+# --- Message filter ---
 
 
 @pytest.mark.parametrize(
@@ -238,7 +238,7 @@ def test_invalid_base64_body_returns_200_without_side_effects():
                 "channel_post": {
                     "message_id": 1,
                     "chat": {"id": -100, "type": "channel"},
-                    "text": "oi",
+                    "text": "hi",
                 },
             },
             id="channel_post",
@@ -278,11 +278,11 @@ def test_photo_with_caption_is_ignored():
         pytest.param(make_update(from_id=True), id="from_id_as_bool"),
         pytest.param(make_update(message_id="789"), id="message_id_as_string"),
         pytest.param(
-            {"update_id": 1, "message": {"from": {"id": 111}, "text": "oi", "chat": {"id": 1, "type": "private"}}},
+            {"update_id": 1, "message": {"from": {"id": 111}, "text": "hi", "chat": {"id": 1, "type": "private"}}},
             id="missing_message_id",
         ),
         pytest.param(
-            {"update_id": 1, "message": {"message_id": 1, "from": {"id": 111}, "text": "oi"}},
+            {"update_id": 1, "message": {"message_id": 1, "from": {"id": 111}, "text": "hi"}},
             id="missing_chat",
         ),
         pytest.param(
@@ -291,7 +291,7 @@ def test_photo_with_caption_is_ignored():
                 "message": {
                     "message_id": 1,
                     "from": {"id": 111},
-                    "text": "oi",
+                    "text": "hi",
                     "chat": {"id": 1},
                 },
             },
@@ -309,13 +309,13 @@ def test_malformed_messages_are_ignored(update):
     assert harness.sqs.sent == []
 
 
-# --- Tuya / aviso no Telegram ---
+# --- Tuya / Telegram notice ---
 
 
 def test_pc_off_turns_on_notifies_telegram_and_enqueues():
     harness = make_deps(already_on=False)
 
-    response = invoke(harness, make_event(make_update(chat_id=555, text="ligar")))
+    response = invoke(harness, make_event(make_update(chat_id=555, text="turn on")))
 
     assert response["statusCode"] == 200
     assert harness.tuya.ensure_calls == 1
@@ -333,7 +333,7 @@ def test_pc_off_turns_on_notifies_telegram_and_enqueues():
 def test_pc_on_does_not_notify_telegram_but_enqueues():
     harness = make_deps(already_on=True)
 
-    response = invoke(harness, make_event(make_update(chat_id=555, text="ligar")))
+    response = invoke(harness, make_event(make_update(chat_id=555, text="turn on")))
 
     assert response["statusCode"] == 200
     assert harness.tuya.ensure_calls == 1
@@ -387,7 +387,7 @@ def test_telegram_unexpected_status_still_enqueues_and_returns_200(caplog):
     urlopen = FakeUrlOpen([FakeResponse(500, b"{}")])
     harness = make_deps(already_on=False, urlopen=urlopen)
 
-    response = invoke(harness, make_event(make_update(text="oi")))
+    response = invoke(harness, make_event(make_update(text="hi")))
 
     assert response["statusCode"] == 200
     assert len(harness.sqs.sent) == 1
@@ -395,7 +395,7 @@ def test_telegram_unexpected_status_still_enqueues_and_returns_200(caplog):
     assert "status_code=500" in caplog.text
 
 
-# --- Falhas de SSM e SQS ---
+# --- SSM and SQS failures ---
 
 
 def test_sqs_failure_returns_200_and_logs_only_type_and_status(caplog):
@@ -470,7 +470,7 @@ def test_dependency_build_failure_returns_200(caplog, monkeypatch):
     assert SENSITIVE_TEXT not in caplog.text
 
 
-# --- Privacidade e cache ---
+# --- Privacy and cache ---
 
 
 def test_logs_never_contain_message_text_tokens_or_secrets(caplog):
@@ -508,23 +508,23 @@ def test_allowlist_changes_are_picked_up_after_ttl():
     assert first["statusCode"] == 200
     assert len(harness.sqs.sent) == 1
 
-    # Remove o usuario da allowlist; apos 60s o cache expira e ele passa a ser ignorado.
+    # Remove the user from the allowlist; after 60s the cache expires and the user is ignored.
     harness.ssm.parameters[ALLOWED_USERS_PARAM] = json.dumps({"222": "guest"})
     response = handler.lambda_handler(make_event(make_update(from_id=111)), None)
     assert response["statusCode"] == 200
-    assert len(harness.sqs.sent) == 2  # ainda em cache
+    assert len(harness.sqs.sent) == 2  # still cached
 
     harness.clock.advance(60)
     response = handler.lambda_handler(make_event(make_update(from_id=111)), None)
     assert response["statusCode"] == 200
-    assert len(harness.sqs.sent) == 2  # agora ignorado
+    assert len(harness.sqs.sent) == 2  # now ignored
 
     response = handler.lambda_handler(make_event(make_update(from_id=222)), None)
     assert response["statusCode"] == 200
     assert len(harness.sqs.sent) == 3
 
 
-# --- Wiring de ambiente ---
+# --- Environment wiring ---
 
 
 def test_build_dependencies_wires_environment_variables(monkeypatch):

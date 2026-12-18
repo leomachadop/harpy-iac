@@ -67,7 +67,7 @@ def test_reads_ssm_without_decryption_and_caches_for_60_seconds():
     assert store.resolve_profile(111, "private") == "admin"
     assert len(ssm.calls) == 1
 
-    # Ao completar 60s o cache expira e o parametro e relido (allowlist dinamica).
+    # After 60s the cache expires and the parameter is re-read (dynamic allowlist).
     ssm.parameters[ALLOWED_USERS_PARAM] = json.dumps({"333": "guest"})
     clock.advance(1)
     assert store.resolve_profile(111, "private") is None

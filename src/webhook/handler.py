@@ -1,13 +1,13 @@
-"""Lambda webhook do HarpyBot.
+"""HarpyBot webhook Lambda.
 
-Fluxo: Telegram -> Function URL -> Lambda.
-1. Valida o header X-Telegram-Bot-Api-Secret-Token contra o segredo no SSM.
-2. Processa apenas updates com message.text de usuários na allowlist do SSM.
-3. Liga o PC via Tuya Cloud API se o switch_1 estiver desligado (e avisa no Telegram).
-4. Enfileira o payload versionado no SQS.
+Flow: Telegram -> Function URL -> Lambda.
+1. Validates the X-Telegram-Bot-Api-Secret-Token header against the secret in SSM.
+2. Processes only updates with message.text from users in the SSM allowlist.
+3. Powers on the PC via the Tuya Cloud API if switch_1 is off (and notifies on Telegram).
+4. Enqueues the versioned payload in SQS.
 
-Privacidade: nunca loga texto de mensagem, tokens ou secrets. Logs contêm apenas
-o tipo da exceção e o status code.
+Privacy: never logs message text, tokens or secrets. Logs contain only
+the exception type and status code.
 """
 
 from __future__ import annotations
@@ -33,11 +33,11 @@ SECRET_HEADER = "x-telegram-bot-api-secret-token"
 DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
 PAYLOAD_VERSION = 1
 TELEGRAM_TIMEOUT_SECONDS = 5
-POWER_ON_MESSAGE = "Ligando o PC, aguarde cerca de 30 segundos."
+POWER_ON_MESSAGE = "Turning the PC on, please wait about 30 seconds."
 
 
 class TelegramError(Exception):
-    """Falha ao chamar a API do Telegram (sem token/URL na mensagem)."""
+    """Failure calling the Telegram API (no token/URL in the message)."""
 
     def __init__(self, message: str, status_code: int | None = None) -> None:
         super().__init__(message)
@@ -45,7 +45,7 @@ class TelegramError(Exception):
 
 
 class Dependencies:
-    """Dependências externas da Lambda, injetáveis nos testes."""
+    """External Lambda dependencies, injectable for tests."""
 
     def __init__(
         self,
@@ -103,7 +103,7 @@ def get_dependencies() -> Dependencies:
 
 
 def set_dependencies(dependencies: Dependencies | None) -> None:
-    """Permite injetar dependências fakes nos testes."""
+    """Allows injecting fake dependencies in tests."""
     global _dependencies
     _dependencies = dependencies
 
@@ -111,7 +111,7 @@ def set_dependencies(dependencies: Dependencies | None) -> None:
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     try:
         return _handle(event)
-    except Exception as exc:  # noqa: BLE001 - nunca deixar exceção escapar para o Telegram
+    except Exception as exc:  # noqa: BLE001 - never let an exception escape to Telegram
         _log_failure("unhandled", exc)
         return _json_response(200, {"ok": True})
 
@@ -171,7 +171,7 @@ def _handle(event: dict[str, Any]) -> dict[str, Any]:
         logger.info("ignored_unauthorized_user")
         return _json_response(200, {"ok": True})
 
-    # O aviso de ligar o PC é best-effort: falhas na Tuya/Telegram não impedem o enfileiramento.
+    # The power-on notice is best-effort: Tuya/Telegram failures do not block enqueueing.
     _ensure_pc_awake(deps, chat_id)
 
     payload = {
@@ -313,7 +313,7 @@ def _exception_status_code(exc: BaseException) -> int | None:
 
 
 def _log_failure(action: str, exc: BaseException) -> None:
-    # Apenas tipo da exceção e status code: nunca logar mensagem, payload, token ou secret.
+    # Exception type and status code only: never log message, payload, token or secret.
     logger.error(
         "harpy_bot_error action=%s exception_type=%s status_code=%s",
         action,
