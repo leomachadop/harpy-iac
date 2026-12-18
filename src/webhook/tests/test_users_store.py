@@ -11,13 +11,24 @@ from helpers import (
 )
 
 
-def make_store(users, *, clock=None, ssm=None, ttl_seconds=users_store.ALLOWED_USERS_CACHE_TTL_SECONDS):
+def make_store(
+    users,
+    *,
+    clock=None,
+    ssm=None,
+    ttl_seconds=users_store.ALLOWED_USERS_CACHE_TTL_SECONDS,
+    partner_chat_id=None,
+):
     clock = clock or FakeClock()
     if ssm is None:
         raw = users if isinstance(users, str) else json.dumps(users)
         ssm = FakeSsmClient({ALLOWED_USERS_PARAM: raw})
     store = users_store.UsersStore(
-        ssm, ALLOWED_USERS_PARAM, ttl_seconds=ttl_seconds, clock=clock
+        ssm,
+        ALLOWED_USERS_PARAM,
+        partner_chat_id=partner_chat_id,
+        ttl_seconds=ttl_seconds,
+        clock=clock,
     )
     return store, ssm, clock
 
@@ -27,6 +38,43 @@ def test_private_chat_returns_profile_from_json():
 
     assert store.resolve_profile(111, "private") == "admin"
     assert store.resolve_profile(222, "private") == "guest"
+
+
+def test_private_chat_returns_partner_when_mapped_in_json():
+    store, _, _ = make_store({"555": "partner"})
+
+    assert store.resolve_profile(555, "private", 555) == "partner"
+
+
+def test_configured_partner_private_chat_returns_partner_profile():
+    store, _, _ = make_store({"111": "admin"}, partner_chat_id=555)
+
+    assert store.resolve_profile(555, "private", 555) == "partner"
+    assert store.resolve_profile(111, "private", 999) == "admin"
+    assert store.resolve_profile(555, "private", 999) is None
+
+
+@pytest.mark.parametrize("chat_type", ["group", "supergroup"])
+def test_partner_chat_id_in_group_still_returns_casa(chat_type):
+    store, _, _ = make_store({"555": "partner"}, partner_chat_id=-100555)
+
+    assert store.resolve_profile(555, chat_type, -100555) == "casa"
+
+
+def test_partner_chat_id_is_ignored_for_non_private_chat_types():
+    store, _, _ = make_store({"111": "admin"}, partner_chat_id=555)
+
+    assert store.resolve_profile(111, "channel", 555) == "admin"
+
+
+@pytest.mark.parametrize("partner_chat_id", ["555", True])
+def test_invalid_partner_chat_id_type_raises_value_error(partner_chat_id):
+    with pytest.raises(ValueError):
+        users_store.UsersStore(
+            FakeSsmClient({ALLOWED_USERS_PARAM: "{}"}),
+            ALLOWED_USERS_PARAM,
+            partner_chat_id=partner_chat_id,
+        )
 
 
 @pytest.mark.parametrize("chat_type", ["group", "supergroup"])

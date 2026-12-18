@@ -22,6 +22,7 @@ Lambda Function URL (authorization_type = NONE — no API Gateway)
 Lambda harpy-bot-webhook (python3.13, 128 MB, outside VPC)
    ├─ SSM  /harpy-bot/telegram-webhook-secret  (SecureString) → validates origin (403 if invalid)
    ├─ SSM  /harpy-bot/allowed-users            (String, JSON) → allowlist by from.id, 60s cache
+   ├─ PARTNER_CHAT_ID (optional env var)       → partner private chat → profile "partner"
    ├─ Tuya Cloud API (Western America, HMAC-SHA256)
    │    └─ switch_1 == false → turns the PC on + notifies on Telegram (~30s)
    └─ SQS  harpy-bot-queue (Standard) — versioned payload v=1
@@ -46,6 +47,7 @@ infra/
   lambda.tf                       # Lambda, log group (7 days), Function URL and permissions
   outputs.tf                      # Function URL, queue URL, parameter names, etc.
   .terraform.lock.hcl             # provider lock file (versioned)
+  terraform.tfvars.example        # local variables example with placeholders
 src/webhook/
   handler.py                      # entrypoint handler.lambda_handler
   users_store.py                  # SSM parameter TTL cache + dynamic allowlist
@@ -58,10 +60,13 @@ src/webhook/
 
 1. **Origin:** the `X-Telegram-Bot-Api-Secret-Token` header is compared against the secret
    at `/harpy-bot/telegram-webhook-secret`. Invalid or missing → `403 Forbidden`.
-2. **Dynamic allowlist by `from.id`:** read from `/harpy-bot/allowed-users` (JSON) with a
-   60-second cache. `from.id` not in the JSON → silently ignored with `200 OK`.
-   - `group` / `supergroup` → profile `casa`.
-   - `private` → profile equals the value in the JSON (`admin`, `guest`, etc.).
+2. **Dynamic allowlist by `from.id` and partner routing:** read from
+   `/harpy-bot/allowed-users` (JSON) with a 60-second cache. `from.id` not in the JSON
+   → silently ignored with `200 OK`, except for the configured partner private chat.
+   - `group` / `supergroup` (for allowlisted users) → profile `casa`.
+   - `private` chat matching the optional `PARTNER_CHAT_ID` → profile `partner`.
+   - other `private` chats → profile equals the value in the JSON (`admin`, `guest`,
+     `partner`, `casa`, etc.).
 3. **Filter:** only updates with `message.text` are processed. Photos, stickers,
    `callback_query`, `edited_message`, etc. → `200 OK` with no side effects.
 4. **Tuya:** checks `switch_1`; if `false`, turns the device on and sends a Telegram
@@ -93,7 +98,8 @@ Parameter `/harpy-bot/allowed-users` (`String`, `Standard` tier), in the format:
 ```json
 {
   "12345678": "admin",
-  "87654321": "guest"
+  "87654321": "guest",
+  "23456789": "partner"
 }
 ```
 
@@ -103,10 +109,16 @@ Update it without `terraform apply` (the Lambda picks it up within 60s):
 aws ssm put-parameter \
   --name /harpy-bot/allowed-users \
   --type String \
-  --value '{"12345678":"admin","87654321":"guest"}' \
+  --value '{"12345678":"admin","87654321":"guest","23456789":"partner"}' \
   --overwrite \
   --region sa-east-1
 ```
+
+To route the partner's private chat to profile `partner`, set `PARTNER_CHAT_ID` via the
+Terraform variable `partner_chat_id` (`TF_VAR_partner_chat_id`, local
+`infra/terraform.tfvars`, or the GitHub secret `PARTNER_CHAT_ID`). Leave it empty to
+disable partner routing. It only applies to `private` chats; household `group` /
+`supergroup` chats still resolve to `casa`. Never commit the real Telegram chat ID.
 
 ## GitHub configuration
 
@@ -122,15 +134,19 @@ aws ssm put-parameter \
 | Secret | `TUYA_CLIENT_SECRET` | Tuya IoT project Access Secret. |
 | Secret | `TUYA_DEVICE_ID` | Tuya device ID that powers on the PC (`switch_1`). |
 | Secret | `ALLOWED_USERS_JSON` | Initial allowlist: `{"<from.id>":"<profile>"}`. |
+| Secret | `PARTNER_CHAT_ID` | Optional Telegram chat_id of the partner private chat routed to `partner`. |
 
 ```bash
 gh variable set AWS_REGION --body "sa-east-1" --repo <owner>/<repo>
 gh variable set TUYA_BASE_URL --body "https://openapi.tuyaus.com" --repo <owner>/<repo>
 gh secret set TELEGRAM_BOT_TOKEN --repo <owner>/<repo>
 gh secret set TELEGRAM_WEBHOOK_SECRET --repo <owner>/<repo>
+gh secret set PARTNER_CHAT_ID --repo <owner>/<repo>
 ```
 
 > Never commit real values: `.env`, `*.tfvars` and `*.tfstate*` are in `.gitignore`.
+> Use [`infra/terraform.tfvars.example`](infra/terraform.tfvars.example) as a local
+> template with placeholders.
 
 ## Deploy
 
@@ -144,6 +160,8 @@ export TF_VAR_tuya_client_id="<access-id>"
 export TF_VAR_tuya_client_secret="<access-secret>"
 export TF_VAR_tuya_device_id="<device-id>"
 export TF_VAR_allowed_users_json='{"12345678":"admin"}'
+# Optional: partner private chat routed to profile "partner" (empty disables it)
+export TF_VAR_partner_chat_id="<partner-telegram-chat-id>"
 # Optional (defaults): TF_VAR_aws_region=sa-east-1, TF_VAR_tuya_base_url=https://openapi.tuyaus.com
 
 terraform -chdir=infra init
@@ -180,7 +198,7 @@ aws sqs receive-message \
 python -m venv .venv
 .venv/Scripts/python -m pip install -r requirements-dev.txt   # Windows
 .venv/bin/python -m pip install -r requirements-dev.txt       # Linux/macOS
-.venv/Scripts/python -m pytest                                # 89 tests, no network/AWS
+.venv/Scripts/python -m pytest                                # 104 tests, no network/AWS
 ```
 
 ## CI/CD

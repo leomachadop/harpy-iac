@@ -14,6 +14,8 @@ from typing import Any, Callable
 ALLOWED_USERS_CACHE_TTL_SECONDS = 60
 GROUP_CHAT_TYPES = frozenset({"group", "supergroup"})
 GROUP_PROFILE = "casa"
+PARTNER_PROFILE = "partner"
+PRIVATE_CHAT_TYPE = "private"
 
 
 class CachedParameter:
@@ -59,8 +61,10 @@ class UsersStore:
     """Resolve a user's profile from the dynamic SSM allowlist.
 
     Rules:
-    - from.id not in the JSON -> returns None (message ignored).
-    - private chat -> returns the JSON value (e.g., "admin", "guest").
+    - from.id not in the JSON -> returns None (message ignored), except for the
+      configured partner private chat.
+    - private chat whose chat_id matches partner_chat_id -> returns "partner".
+    - other private chats -> returns the JSON value (e.g., "admin", "guest").
     - group/supergroup -> returns "casa" (the home PC is triggered by the group).
     """
 
@@ -69,9 +73,15 @@ class UsersStore:
         ssm_client: Any,
         parameter_name: str,
         *,
+        partner_chat_id: int | None = None,
         ttl_seconds: int = ALLOWED_USERS_CACHE_TTL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        if partner_chat_id is not None and (
+            not isinstance(partner_chat_id, int) or isinstance(partner_chat_id, bool)
+        ):
+            raise ValueError("partner_chat_id must be an integer or None")
+        self.partner_chat_id = partner_chat_id
         self._parameter = CachedParameter(
             ssm_client,
             parameter_name,
@@ -80,14 +90,27 @@ class UsersStore:
             clock=clock,
         )
 
-    def resolve_profile(self, from_id: int, chat_type: str | None) -> str | None:
+    def resolve_profile(
+        self,
+        from_id: int,
+        chat_type: str | None,
+        chat_id: int | None = None,
+    ) -> str | None:
         users = self._load_users()
-        profile = users.get(str(from_id))
-        if profile is None:
-            return None
         if chat_type in GROUP_CHAT_TYPES:
+            if str(from_id) not in users:
+                return None
             return GROUP_PROFILE
-        return profile
+        if self._is_partner_chat(chat_type, chat_id):
+            return PARTNER_PROFILE
+        return users.get(str(from_id))
+
+    def _is_partner_chat(self, chat_type: str | None, chat_id: int | None) -> bool:
+        return (
+            chat_type == PRIVATE_CHAT_TYPE
+            and self.partner_chat_id is not None
+            and chat_id == self.partner_chat_id
+        )
 
     def _load_users(self) -> dict[str, str]:
         raw = self._parameter.get()

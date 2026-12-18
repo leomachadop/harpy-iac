@@ -51,13 +51,25 @@ variable "tuya_device_id" {
 }
 
 variable "allowed_users_json" {
-  description = "Initial JSON allowlist: {\"<from.id>\": \"<profile>\"}. After creation it is updated directly in SSM (ignore_changes)."
+  description = "Initial JSON allowlist: {\"<from.id>\": \"<profile>\"} (e.g. admin, guest, partner, casa). After creation it is updated directly in SSM (ignore_changes)."
   type        = string
   sensitive   = true
 
   validation {
     condition     = can(keys(jsondecode(var.allowed_users_json)))
     error_message = "allowed_users_json must be a JSON object in the format {\"<from.id>\": \"<profile>\"}."
+  }
+}
+
+variable "partner_chat_id" {
+  description = "Optional Telegram chat_id of the partner's private chat, routed to the partner profile. Leave empty to disable partner routing."
+  type        = string
+  default     = ""
+  sensitive   = true
+
+  validation {
+    condition     = var.partner_chat_id == "" || can(regex("^-?[0-9]+$", var.partner_chat_id))
+    error_message = "partner_chat_id must be empty or an integer Telegram chat ID."
   }
 }
 

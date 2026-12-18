@@ -83,6 +83,75 @@ def test_private_user_with_casa_profile_keeps_casa():
     assert payload["profile"] == "casa"
 
 
+def test_partner_private_chat_routes_to_partner_profile():
+    harness = make_deps(users={"111": "admin"}, partner_chat_id=555)
+    update = make_update(
+        text="good evening",
+        from_id=555,
+        chat_id=555,
+        chat_type="private",
+        message_id=77,
+    )
+
+    response = invoke(harness, make_event(update))
+
+    assert response["statusCode"] == 200
+    assert body_of(response) == {"ok": True}
+    assert len(harness.sqs.sent) == 1
+    assert json.loads(harness.sqs.sent[0]["MessageBody"]) == {
+        "v": 1,
+        "profile": "partner",
+        "chat_id": 555,
+        "chat_type": "private",
+        "from_id": 555,
+        "message_id": 77,
+        "text": "good evening",
+        "raw_update": update,
+    }
+
+
+def test_partner_private_chat_with_allowlisted_profile_routes_to_partner():
+    harness = make_deps(users={"111": "admin", "555": "guest"}, partner_chat_id=555)
+
+    invoke(harness, make_event(make_update(from_id=555, chat_id=555, chat_type="private")))
+
+    payload = json.loads(harness.sqs.sent[0]["MessageBody"])
+    assert payload["profile"] == "partner"
+    assert payload["chat_id"] == 555
+    assert payload["from_id"] == 555
+
+
+def test_partner_config_does_not_change_admin_private_chat():
+    harness = make_deps(users={"111": "admin"}, partner_chat_id=555)
+
+    invoke(harness, make_event(make_update(from_id=111, chat_id=111, chat_type="private")))
+
+    payload = json.loads(harness.sqs.sent[0]["MessageBody"])
+    assert payload["profile"] == "admin"
+
+
+def test_unknown_private_chat_is_ignored_when_partner_is_configured():
+    harness = make_deps(users={"111": "admin"}, partner_chat_id=555)
+
+    response = invoke(harness, make_event(make_update(from_id=999, chat_id=999, text=SENSITIVE_TEXT)))
+
+    assert response["statusCode"] == 200
+    assert body_of(response) == {"ok": True}
+    assert harness.tuya.ensure_calls == 0
+    assert harness.sqs.sent == []
+    assert harness.urlopen.requests == []
+
+
+def test_partner_chat_id_in_group_still_routes_to_casa():
+    harness = make_deps(users={"555": "partner"}, partner_chat_id=-100555)
+
+    invoke(harness, make_event(make_update(chat_id=-100555, from_id=555, chat_type="group")))
+
+    payload = json.loads(harness.sqs.sent[0]["MessageBody"])
+    assert payload["profile"] == "casa"
+    assert payload["chat_type"] == "group"
+
+
 def test_unknown_user_is_ignored_silently():
     harness = make_deps(users={"111": "admin"})
 
@@ -544,6 +613,7 @@ def test_build_dependencies_wires_environment_variables(monkeypatch):
     monkeypatch.setenv("TUYA_DEVICE_ID", "device-id")
     monkeypatch.setenv("SQS_QUEUE_URL", TEST_QUEUE_URL)
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TEST_BOT_TOKEN)
+    monkeypatch.setenv("PARTNER_CHAT_ID", " 555 ")
     monkeypatch.delenv("TUYA_BASE_URL", raising=False)
     monkeypatch.delenv("TELEGRAM_API_BASE", raising=False)
 
@@ -556,6 +626,40 @@ def test_build_dependencies_wires_environment_variables(monkeypatch):
     assert deps.tuya.client_id == "client-id"
     assert deps.tuya.device_id == "device-id"
     assert deps.webhook_secret_provider.get() == "s3cr3t-value"
-    assert deps.users_store.resolve_profile(111, "private") == "admin"
+    assert deps.users_store.partner_chat_id == 555
+    assert deps.users_store.resolve_profile(111, "private", 111) == "admin"
+    assert deps.users_store.resolve_profile(555, "private", 555) == "partner"
     assert {"Name": WEBHOOK_SECRET_PARAM, "WithDecryption": True} in ssm.calls
     assert {"Name": ALLOWED_USERS_PARAM, "WithDecryption": False} in ssm.calls
+
+
+@pytest.mark.parametrize("raw_partner_chat_id", ["", "not-a-chat-id", "12.5"])
+def test_build_dependencies_ignores_empty_or_invalid_partner_chat_id(
+    monkeypatch, caplog, raw_partner_chat_id
+):
+    caplog.set_level(logging.DEBUG)
+    ssm = FakeSsmClient(
+        {
+            ALLOWED_USERS_PARAM: json.dumps({"111": "admin"}),
+            WEBHOOK_SECRET_PARAM: "s3cr3t-value",
+        }
+    )
+    sqs = FakeSqsClient()
+    clients = {"ssm": ssm, "sqs": sqs}
+    monkeypatch.setattr(handler.boto3, "client", lambda service: clients[service])
+    monkeypatch.setenv("ALLOWED_USERS_PARAM", ALLOWED_USERS_PARAM)
+    monkeypatch.setenv("WEBHOOK_SECRET_PARAM", WEBHOOK_SECRET_PARAM)
+    monkeypatch.setenv("TUYA_CLIENT_ID", "client-id")
+    monkeypatch.setenv("TUYA_CLIENT_SECRET", "client-secret")
+    monkeypatch.setenv("TUYA_DEVICE_ID", "device-id")
+    monkeypatch.setenv("SQS_QUEUE_URL", TEST_QUEUE_URL)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TEST_BOT_TOKEN)
+    monkeypatch.setenv("PARTNER_CHAT_ID", raw_partner_chat_id)
+
+    deps = handler.get_dependencies()
+
+    assert deps.users_store.partner_chat_id is None
+    assert deps.users_store.resolve_profile(111, "private", 111) == "admin"
+    if raw_partner_chat_id:
+        assert "invalid_partner_chat_id_config" in caplog.text
+        assert raw_partner_chat_id not in caplog.text

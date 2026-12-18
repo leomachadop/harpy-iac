@@ -1,0 +1,23 @@
+# Example local variables file.
+# Copy to terraform.tfvars (gitignored) and replace every placeholder.
+# Never commit real Telegram IDs, tokens, or secrets.
+
+aws_region    = "sa-east-1"
+project_name  = "harpy-bot"
+tuya_base_url = "https://openapi.tuyaus.com"
+
+telegram_bot_token      = "<telegram-bot-token>"
+telegram_webhook_secret = "<telegram-webhook-secret>"
+tuya_client_id          = "<tuya-client-id>"
+tuya_client_secret      = "<tuya-client-secret>"
+tuya_device_id          = "<tuya-device-id>"
+
+# JSON object mapping allowed Telegram from.id values to profiles.
+# Supported profile values include "admin", "guest", and "partner".
+allowed_users_json = "{\"<admin-from-id>\": \"admin\", \"<partner-from-id>\": \"partner\", \"<guest-from-id>\": \"guest\"}"
+
+# Telegram chat_id of the partner's private chat, routed to the "partner" profile.
+# Leave empty to disable dedicated partner routing.
+partner_chat_id = ""
+
+log_retention_days = 7
