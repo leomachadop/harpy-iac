@@ -25,7 +25,7 @@ resource "aws_cloudwatch_log_group" "webhook" {
 
 resource "aws_lambda_function" "webhook" {
   function_name = local.function_name
-  description   = "Webhook do Telegram do HarpyBot: valida usuario, liga o PC via Tuya e enfileira no SQS."
+  description   = "HarpyBot Telegram webhook: validates the user, powers on the PC via Tuya and enqueues to SQS."
   role          = aws_iam_role.webhook.arn
   runtime       = "python3.13"
   handler       = "handler.lambda_handler"
@@ -57,14 +57,14 @@ resource "aws_lambda_function" "webhook" {
   ]
 }
 
-# Function URL publica (authorization_type NONE). Nunca usar API Gateway (custo).
+# Public Function URL (authorization_type NONE). Never use API Gateway (cost).
 resource "aws_lambda_function_url" "webhook" {
   function_name      = aws_lambda_function.webhook.function_name
   authorization_type = "NONE"
 }
 
-# Function URL com NONE exige as duas permissoes de invocacao publica.
-# depends_on evita AddPermission concorrente com a criacao da Function URL (409).
+# Function URL with NONE requires both public invocation permissions.
+# depends_on avoids concurrent AddPermission with Function URL creation (409).
 resource "aws_lambda_permission" "function_url_invoke_url" {
   statement_id           = "AllowFunctionUrlInvokeUrl"
   action                 = "lambda:InvokeFunctionUrl"

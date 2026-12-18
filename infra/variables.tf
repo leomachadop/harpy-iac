@@ -1,73 +1,73 @@
 variable "aws_region" {
-  description = "Regiao AWS onde todos os recursos serao criados."
+  description = "AWS region where all resources will be created."
   type        = string
   default     = "sa-east-1"
 }
 
 variable "project_name" {
-  description = "Prefixo usado nos nomes dos recursos (fila, funcao, parametros SSM)."
+  description = "Prefix used in resource names (queue, function, SSM parameters)."
   type        = string
   default     = "harpy-bot"
 }
 
 variable "telegram_bot_token" {
-  description = "Token do bot do Telegram (BotFather). Vai para env var da Lambda."
+  description = "Telegram bot token (BotFather). Passed to the Lambda as an environment variable."
   type        = string
   sensitive   = true
 }
 
 variable "telegram_webhook_secret" {
-  description = "Secret token do webhook do Telegram, validado no header X-Telegram-Bot-Api-Secret-Token."
+  description = "Telegram webhook secret token, validated against the X-Telegram-Bot-Api-Secret-Token header."
   type        = string
   sensitive   = true
 }
 
 variable "tuya_base_url" {
-  description = "Endpoint da Tuya Cloud API. Western America por padrao."
+  description = "Tuya Cloud API endpoint. Western America by default."
   type        = string
   default     = "https://openapi.tuyaus.com"
 
   validation {
     condition     = can(regex("^https://[a-z0-9.-]+$", var.tuya_base_url))
-    error_message = "tuya_base_url deve ser uma URL https valida, ex.: https://openapi.tuyaus.com."
+    error_message = "tuya_base_url must be a valid https URL, e.g. https://openapi.tuyaus.com."
   }
 }
 
 variable "tuya_client_id" {
-  description = "Access ID do projeto na Tuya IoT Platform."
+  description = "Tuya IoT Platform project Access ID."
   type        = string
   sensitive   = true
 }
 
 variable "tuya_client_secret" {
-  description = "Access Secret do projeto na Tuya IoT Platform."
+  description = "Tuya IoT Platform project Access Secret."
   type        = string
   sensitive   = true
 }
 
 variable "tuya_device_id" {
-  description = "ID do dispositivo Tuya que liga o PC (switch_1)."
+  description = "Tuya device ID that powers on the PC (switch_1)."
   type        = string
 }
 
 variable "allowed_users_json" {
-  description = "Allowlist inicial em JSON: {\"<from.id>\": \"<perfil>\"}. Depois da criacao, e atualizada direto no SSM (ignore_changes)."
+  description = "Initial JSON allowlist: {\"<from.id>\": \"<profile>\"}. After creation it is updated directly in SSM (ignore_changes)."
   type        = string
   sensitive   = true
 
   validation {
     condition     = can(keys(jsondecode(var.allowed_users_json)))
-    error_message = "allowed_users_json deve ser um objeto JSON no formato {\"<from.id>\": \"<perfil>\"}."
+    error_message = "allowed_users_json must be a JSON object in the format {\"<from.id>\": \"<profile>\"}."
   }
 }
 
 variable "log_retention_days" {
-  description = "Retencao dos logs da Lambda no CloudWatch. Maximo permitido: 7 dias (custo zero)."
+  description = "CloudWatch retention for Lambda logs. Maximum allowed: 7 days (zero cost)."
   type        = number
   default     = 7
 
   validation {
     condition     = var.log_retention_days >= 1 && var.log_retention_days <= 7
-    error_message = "log_retention_days deve estar entre 1 e 7 para manter o custo zero."
+    error_message = "log_retention_days must be between 1 and 7 to keep cost at zero."
   }
 }
