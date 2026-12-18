@@ -31,7 +31,8 @@ Lambda harpy-bot-webhook (python3.13, 128 MB, fora de VPC)
 ### Estrutura do repositório
 
 ```
-CLAUDE.md                         # este documento
+README.md                         # visão geral e guia rápido
+AGENTS.md                         # este documento (arquitetura, convenções e operação)
 pytest.ini                        # configuração do pytest
 requirements-dev.txt              # dependências apenas de teste (pytest, boto3)
 infra/
