@@ -131,6 +131,7 @@ def make_deps(
     *,
     users: dict[str, str] | None = None,
     users_raw: str | None = None,
+    partner_chat_id: int | None = None,
     webhook_secret: str | None = TEST_WEBHOOK_SECRET,
     already_on: bool = False,
     tuya_error: BaseException | None = None,
@@ -156,7 +157,12 @@ def make_deps(
     urlopen = urlopen if urlopen is not None else FakeUrlOpen([FakeResponse(200, b'{"ok": true}')])
 
     deps = handler.Dependencies(
-        users_store=users_store.UsersStore(ssm, ALLOWED_USERS_PARAM, clock=clock),
+        users_store=users_store.UsersStore(
+            ssm,
+            ALLOWED_USERS_PARAM,
+            partner_chat_id=partner_chat_id,
+            clock=clock,
+        ),
         webhook_secret_provider=users_store.CachedParameter(
             ssm,
             WEBHOOK_SECRET_PARAM,

@@ -75,7 +75,11 @@ _dependencies: Dependencies | None = None
 def _build_dependencies() -> Dependencies:
     ssm_client = boto3.client("ssm")
     return Dependencies(
-        users_store=UsersStore(ssm_client, os.environ["ALLOWED_USERS_PARAM"]),
+        users_store=UsersStore(
+            ssm_client,
+            os.environ["ALLOWED_USERS_PARAM"],
+            partner_chat_id=_parse_optional_chat_id(os.environ.get("PARTNER_CHAT_ID")),
+        ),
         webhook_secret_provider=CachedParameter(
             ssm_client,
             os.environ["WEBHOOK_SECRET_PARAM"],
@@ -162,7 +166,7 @@ def _handle(event: dict[str, Any]) -> dict[str, Any]:
         return _json_response(200, {"ok": True})
 
     try:
-        profile = deps.users_store.resolve_profile(from_id, chat_type)
+        profile = deps.users_store.resolve_profile(from_id, chat_type, chat_id)
     except Exception as exc:  # noqa: BLE001
         _log_failure("load_allowed_users", exc)
         return _json_response(200, {"ok": True})
@@ -295,6 +299,19 @@ def _extract_from_id(message: dict[str, Any]) -> int | None:
 
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _parse_optional_chat_id(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    value = raw.strip()
+    if not value:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        logger.warning("invalid_partner_chat_id_config")
+        return None
 
 
 def _exception_status_code(exc: BaseException) -> int | None:

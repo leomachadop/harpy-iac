@@ -18,6 +18,7 @@ Lambda harpy-bot-webhook (python3.13, 128 MB, outside VPC)
    ├─ SSM Parameter Store (Standard)
    │    ├─ /harpy-bot/telegram-webhook-secret  (SecureString) → validates the header (403 if invalid)
    │    └─ /harpy-bot/allowed-users            (String, JSON) → dynamic allowlist, 60s cache
+   ├─ PARTNER_CHAT_ID (optional env var) → partner private chat routed to profile "partner"
    ├─ Tuya Cloud API (Western America, HMAC-SHA256)
    │    └─ switch_1 == false → turns the PC on + notifies on Telegram (~30s)
    ├─ Telegram Bot API (sendMessage) — only when the PC was off
@@ -43,6 +44,7 @@ infra/
   lambda.tf                       # Lambda, log group (7 days), Function URL and permissions
   outputs.tf                      # Function URL, queue URL, parameter names, etc.
   .terraform.lock.hcl             # provider lock file (versioned)
+  terraform.tfvars.example        # local variables example with placeholders
 src/webhook/
   handler.py                      # entrypoint handler.lambda_handler
   users_store.py                  # SSM parameter TTL cache + dynamic allowlist
@@ -89,12 +91,17 @@ Files:
    - Missing or invalid header → `403 Forbidden` with `{"ok": false}`, no side effects.
    - Failure to read the secret from SSM → exception caught, logged (type + status) and
      `200 OK` with no side effects.
-2. **Dynamic allowlist by `from.id`** — never hardcode IDs. The list is read from
-   `/harpy-bot/allowed-users` (JSON) with a **60-second** in-memory cache.
-   - `from.id` (integer) not in the JSON → silently ignore and return `200 OK`.
+2. **Dynamic allowlist by `from.id` and partner routing** — never hardcode IDs. The list
+   is read from `/harpy-bot/allowed-users` (JSON) with a **60-second** in-memory cache.
+   - `from.id` (integer) not in the JSON → silently ignore and return `200 OK`, except
+     for the configured partner private chat below.
    - `chat.type` `group` or `supergroup` (with `from.id` in the allowlist) → profile `casa`.
-   - `chat.type` `private` → profile equals the value mapped to the ID in the JSON (e.g.,
-     `admin`, `guest`). A `"casa"` value in the JSON is also allowed.
+   - `chat.type` `private` whose `chat.id` matches the optional `PARTNER_CHAT_ID`
+     environment variable → profile `partner`. Empty/unset disables this routing; it
+     never overrides `group`/`supergroup` `casa` routing. A non-integer value is ignored
+     and logged as `invalid_partner_chat_id_config` without the raw value.
+   - other `chat.type` `private` → profile equals the value mapped to the ID in the JSON
+     (e.g., `admin`, `guest`, `partner`). A `"casa"` value in the JSON is also allowed.
 3. **Message filter** — process only updates containing `message.text` (a string).
    Photos, stickers, documents, captions, `edited_message`, `callback_query`,
    `channel_post`, etc. → immediate `200 OK`, no side effects. Malformed messages (missing
@@ -138,7 +145,7 @@ Files:
 | Field | Description |
 |---|---|
 | `v` | Payload schema version (currently `1`, constant `PAYLOAD_VERSION`). |
-| `profile` | Resolved profile (`casa` for group/supergroup; JSON value for private). |
+| `profile` | Resolved profile (`casa` for group/supergroup; `partner` for the configured partner private chat; JSON value for other private chats). |
 | `chat_id` | `message.chat.id` (agent reply destination). |
 | `chat_type` | `message.chat.type` (`private`, `group`, `supergroup`). |
 | `from_id` | `message.from.id` (sender validated against the allowlist). |
@@ -155,12 +162,14 @@ Files:
 ```json
 {
   "12345678": "admin",
-  "87654321": "guest"
+  "87654321": "guest",
+  "23456789": "partner"
 }
 ```
 
-- **Profiles:** in private chats the profile is the JSON value; in `group`/`supergroup`
-  the profile is always `casa`.
+- **Profiles:** in private chats the profile is the JSON value, except the configured
+  partner private chat (`PARTNER_CHAT_ID`) which resolves to `partner`; in
+  `group`/`supergroup` the profile is always `casa`.
 - **Invalid JSON** (non-object, empty/non-string value) → exception caught, logged by type,
   update ignored with `200 OK`.
 - **Cache:** 60s in the Lambda memory; SSM updates propagate within 60s, with no deploy or
@@ -196,6 +205,7 @@ aws ssm get-parameter \
 | `TELEGRAM_BOT_TOKEN` | Lambda env var (sensitive) | BotFather token. |
 | `TUYA_CLIENT_ID`, `TUYA_CLIENT_SECRET`, `TUYA_DEVICE_ID` | Lambda env var | Tuya project credentials (`CLIENT_SECRET` sensitive). |
 | `TUYA_BASE_URL` | Lambda env var (via Terraform var) | `https://openapi.tuyaus.com` (Western America). |
+| `PARTNER_CHAT_ID` | Lambda env var (via Terraform var) | Optional Telegram chat_id of the partner private chat routed to profile `partner`; empty disables. |
 | `ALLOWED_USERS_PARAM`, `WEBHOOK_SECRET_PARAM`, `SQS_QUEUE_URL`, `TELEGRAM_API_BASE`, `LOG_LEVEL` | Lambda env var | Set by Terraform. |
 
 **Lambda IAM (least privilege):**
@@ -211,12 +221,14 @@ No `ssm:*`, `ssm:GetParametersByPath`, `sqs:*`, `kms:*` or broad managed policie
 
 - AWS provider `~> 6.0`, `archive` provider `~> 2.4`, Terraform `>= 1.9.0`.
 - Local state (no remote backend to keep cost at zero). `*.tfstate*` and `*.tfvars` are
-  in `.gitignore` — **never commit** them.
+  in `.gitignore` — **never commit** them. `infra/terraform.tfvars.example` documents the
+  expected local variables with placeholders.
 - Variables defined in `variables.tf`: `aws_region` (default `sa-east-1`),
   `project_name` (default `harpy-bot`), `telegram_bot_token`, `telegram_webhook_secret`,
   `tuya_base_url` (default `https://openapi.tuyaus.com`), `tuya_client_id`,
-  `tuya_client_secret`, `tuya_device_id`, `allowed_users_json`, `log_retention_days`
-  (default 7, max 7).
+  `tuya_client_secret`, `tuya_device_id`, `allowed_users_json`, `partner_chat_id`
+  (default `""`; optional partner private chat routed to profile `partner`),
+  `log_retention_days` (default 7, max 7).
 - Outputs in `outputs.tf`: `lambda_function_url` (required), `lambda_function_name`,
   `sqs_queue_url`, `sqs_queue_arn`, `allowed_users_parameter_name`,
   `webhook_secret_parameter_name`, `aws_region`.
@@ -243,6 +255,7 @@ export TF_VAR_tuya_client_id=...
 export TF_VAR_tuya_client_secret=...
 export TF_VAR_tuya_device_id=...
 export TF_VAR_allowed_users_json='{"12345678":"admin"}'
+export TF_VAR_partner_chat_id=...   # optional; empty disables partner routing
 ```
 
 ## Tests (`pytest`)
@@ -253,10 +266,11 @@ export TF_VAR_allowed_users_json='{"12345678":"admin"}'
   `handler.set_dependencies(...)`, `FakeSsmClient`, `FakeSqsClient`, `FakeTuya` and
   `FakeUrlOpen`.
 - Coverage: secret validation (403/200), case-insensitive header, HTTP method,
-  JSON/base64 body, `message.text` filter, allowlist/profiles, 60s TTL cache, Tuya
-  HMAC-SHA256 signature (token/status/commands), token cache/refresh/1010, `switch_1`
-  on/off, Telegram notice only when off, versioned SQS payload, SSM/Tuya/Telegram/SQS
-  failures always returning 200, logs free of text/tokens/secrets, and env var wiring.
+  JSON/base64 body, `message.text` filter, allowlist/profiles (including partner routing
+  and `casa` group precedence), 60s TTL cache, Tuya HMAC-SHA256 signature
+  (token/status/commands), token cache/refresh/1010, `switch_1` on/off, Telegram notice
+  only when off, versioned SQS payload, SSM/Tuya/Telegram/SQS failures always returning
+  200, logs free of text/tokens/secrets, and env var wiring.
 
 ```bash
 python -m venv .venv
@@ -291,6 +305,7 @@ the standard library + `boto3`.
 | Secret | `TUYA_CLIENT_SECRET` | Tuya Access Secret → `TF_VAR_tuya_client_secret`. |
 | Secret | `TUYA_DEVICE_ID` | Tuya device ID → `TF_VAR_tuya_device_id`. |
 | Secret | `ALLOWED_USERS_JSON` | Initial allowlist → `TF_VAR_allowed_users_json`. |
+| Secret | `PARTNER_CHAT_ID` | Optional partner private chat_id → `TF_VAR_partner_chat_id` (empty disables). |
 
 ```bash
 gh variable set AWS_REGION --body "sa-east-1" -R leomachadop/harpy-iac
