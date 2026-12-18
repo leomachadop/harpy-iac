@@ -1,77 +1,77 @@
 # HarpyBot
 
-Proxy serverless na AWS para o bot do Telegram **HarpyBot**: intercepta as mensagens
-pelo webhook, valida os usuários permitidos de forma **dinâmica** (SSM Parameter Store),
-liga o PC de casa sob demanda via **Tuya Cloud API (Smart Life)** caso ele esteja desligado
-e enfileira a mensagem no **Amazon SQS** para o agente local (Windows) consumir.
+Serverless AWS proxy for the **HarpyBot** Telegram bot: it intercepts messages through
+the webhook, validates allowed users **dynamically** (SSM Parameter Store), powers on the
+home PC on demand via the **Tuya Cloud API (Smart Life)** when it is off, and enqueues
+the message in **Amazon SQS** for the local (Windows) agent to consume.
 
-- **Custo:** US$ 0,00 — todos os recursos cabem no **AWS Always Free**.
-- **IaC:** Terraform, estruturado em [`infra/`](infra/).
-- **Runtime:** AWS Lambda **Python 3.13**, usando apenas biblioteca padrão + `boto3` (nativo).
-- **Endpoint:** Lambda Function URL (`authorization_type = "NONE"`), sem API Gateway.
+- **Cost:** US$ 0.00 — every resource fits in the **AWS Always Free** tier.
+- **IaC:** Terraform, structured under [`infra/`](infra/).
+- **Runtime:** AWS Lambda **Python 3.13**, using only the standard library + `boto3` (built-in).
+- **Endpoint:** Lambda Function URL (`authorization_type = "NONE"`), no API Gateway.
 
-## Arquitetura
+## Architecture
 
 ```
 Telegram
-   │  POST + header X-Telegram-Bot-Api-Secret-Token
+   │  POST + X-Telegram-Bot-Api-Secret-Token header
    ▼
-Lambda Function URL (authorization_type = NONE — sem API Gateway)
+Lambda Function URL (authorization_type = NONE — no API Gateway)
    │
    ▼
-Lambda harpy-bot-webhook (python3.13, 128 MB, fora de VPC)
-   ├─ SSM  /harpy-bot/telegram-webhook-secret  (SecureString) → valida origem (403 se inválido)
-   ├─ SSM  /harpy-bot/allowed-users            (String, JSON) → allowlist por from.id, cache de 60s
+Lambda harpy-bot-webhook (python3.13, 128 MB, outside VPC)
+   ├─ SSM  /harpy-bot/telegram-webhook-secret  (SecureString) → validates origin (403 if invalid)
+   ├─ SSM  /harpy-bot/allowed-users            (String, JSON) → allowlist by from.id, 60s cache
    ├─ Tuya Cloud API (Western America, HMAC-SHA256)
-   │    └─ switch_1 == false → liga o PC + avisa no Telegram (~30s)
-   └─ SQS  harpy-bot-queue (Standard) — payload versionado v=1
+   │    └─ switch_1 == false → turns the PC on + notifies on Telegram (~30s)
+   └─ SQS  harpy-bot-queue (Standard) — versioned payload v=1
                                         │
                                         ▼
-                      Agente local (Windows) — consumidor SQS
+                      Local agent (Windows) — SQS consumer
 ```
 
-## Estrutura do repositório
+## Repository structure
 
 ```
-README.md                         # este guia
-AGENTS.md                         # documentação detalhada (arquitetura, convenções e operação)
-pytest.ini                        # configuração do pytest
-requirements-dev.txt              # dependências apenas de teste (pytest, boto3)
+README.md                         # this guide
+AGENTS.md                         # detailed documentation (architecture, conventions and operations)
+pytest.ini                        # pytest configuration
+requirements-dev.txt              # test-only dependencies (pytest, boto3)
 infra/
-  main.tf                         # terraform + provider AWS + default_tags
-  variables.tf                    # variáveis de entrada (com validações)
-  sqs.tf                          # fila harpy-bot-queue
-  ssm.tf                          # parâmetros SSM (allowlist + webhook secret)
-  iam.tf                          # role e policy de permissões mínimas da Lambda
-  lambda.tf                       # Lambda, log group (7 dias), Function URL e permissions
-  outputs.tf                      # Function URL, queue URL, nomes dos parâmetros etc.
-  .terraform.lock.hcl             # lock dos providers (versionado)
+  main.tf                         # terraform + AWS provider + default_tags
+  variables.tf                    # input variables (with validations)
+  sqs.tf                          # harpy-bot-queue
+  ssm.tf                          # SSM parameters (allowlist + webhook secret)
+  iam.tf                          # Lambda role and least-privilege policy
+  lambda.tf                       # Lambda, log group (7 days), Function URL and permissions
+  outputs.tf                      # Function URL, queue URL, parameter names, etc.
+  .terraform.lock.hcl             # provider lock file (versioned)
 src/webhook/
   handler.py                      # entrypoint handler.lambda_handler
-  users_store.py                  # cache TTL de parâmetros SSM + allowlist dinâmica
-  tuya_client.py                  # cliente Tuya (HMAC-SHA256, token, switch_1)
-  tests/                          # testes unitários (pytest) com fakes, sem rede/AWS
-.github/workflows/terraform.yml   # CI: fmt, validate, pytest e plan em PRs para main
+  users_store.py                  # SSM parameter TTL cache + dynamic allowlist
+  tuya_client.py                  # Tuya client (HMAC-SHA256, token, switch_1)
+  tests/                          # unit tests (pytest) with fakes, no network/AWS
+.github/workflows/terraform.yml   # CI: fmt, validate, pytest and plan on PRs to main
 ```
 
-## Regras de negócio (resumo)
+## Business rules (summary)
 
-1. **Origem:** o header `X-Telegram-Bot-Api-Secret-Token` é comparado com o segredo em
-   `/harpy-bot/telegram-webhook-secret`. Inválido ou ausente → `403 Forbidden`.
-2. **Allowlist dinâmica por `from.id`:** lida de `/harpy-bot/allowed-users` (JSON) com cache
-   de 60s. `from.id` fora do JSON → ignorado com `200 OK`.
-   - `group` / `supergroup` → perfil `casa`.
-   - `private` → perfil igual ao valor do JSON (`admin`, `guest`, etc.).
-3. **Filtro:** só processa updates com `message.text`. Foto, sticker, `callback_query`,
-   `edited_message` etc. → `200 OK` sem efeitos colaterais.
-4. **Tuya:** verifica `switch_1`; se `false`, liga o dispositivo e envia mensagem no
-   Telegram avisando que o PC está ligando (~30s). Se `true`, não avisa.
-5. **SQS:** sempre enfileira o payload versionado (mesmo se Tuya/Telegram falharem).
-6. **Erros e privacidade:** qualquer exceção é capturada e logada apenas com tipo +
-   status code (nunca texto de mensagem, tokens ou secrets). A Lambda sempre responde
-   `200 OK` ao Telegram, exceto segredo inválido (`403`).
+1. **Origin:** the `X-Telegram-Bot-Api-Secret-Token` header is compared against the secret
+   at `/harpy-bot/telegram-webhook-secret`. Invalid or missing → `403 Forbidden`.
+2. **Dynamic allowlist by `from.id`:** read from `/harpy-bot/allowed-users` (JSON) with a
+   60-second cache. `from.id` not in the JSON → silently ignored with `200 OK`.
+   - `group` / `supergroup` → profile `casa`.
+   - `private` → profile equals the value in the JSON (`admin`, `guest`, etc.).
+3. **Filter:** only updates with `message.text` are processed. Photos, stickers,
+   `callback_query`, `edited_message`, etc. → `200 OK` with no side effects.
+4. **Tuya:** checks `switch_1`; if `false`, turns the device on and sends a Telegram
+   message saying the PC is powering on (~30s). If `true`, no notice is sent.
+5. **SQS:** always enqueues the versioned payload (even if Tuya/Telegram fail).
+6. **Errors and privacy:** every exception is caught and logged with only its type +
+   status code (never message text, tokens or secrets). The Lambda always replies
+   `200 OK` to Telegram, except for an invalid secret (`403`).
 
-### Payload SQS (`v = 1`)
+### SQS payload (`v = 1`)
 
 ```json
 {
@@ -86,9 +86,9 @@ src/webhook/
 }
 ```
 
-## Allowlist dinâmica no SSM
+## Dynamic allowlist in SSM
 
-Parâmetro `/harpy-bot/allowed-users` (`String`, tier `Standard`), no formato:
+Parameter `/harpy-bot/allowed-users` (`String`, `Standard` tier), in the format:
 
 ```json
 {
@@ -97,7 +97,7 @@ Parâmetro `/harpy-bot/allowed-users` (`String`, tier `Standard`), no formato:
 }
 ```
 
-Atualize sem `terraform apply` (a Lambda propaga em até 60s):
+Update it without `terraform apply` (the Lambda picks it up within 60s):
 
 ```bash
 aws ssm put-parameter \
@@ -108,20 +108,20 @@ aws ssm put-parameter \
   --region sa-east-1
 ```
 
-## Configuração do GitHub
+## GitHub configuration
 
-| Tipo | Nome | Uso |
+| Type | Name | Purpose |
 |---|---|---|
-| Variable | `AWS_REGION` | Região AWS (padrão `sa-east-1`). |
-| Variable | `TUYA_BASE_URL` | Endpoint Tuya Western America (`https://openapi.tuyaus.com`). |
-| Secret | `AWS_ACCESS_KEY_ID` | Credencial AWS para o `terraform plan` no CI. |
-| Secret | `AWS_SECRET_ACCESS_KEY` | Credencial AWS para o `terraform plan` no CI. |
-| Secret | `TELEGRAM_BOT_TOKEN` | Token do bot (BotFather). |
-| Secret | `TELEGRAM_WEBHOOK_SECRET` | `secret_token` do `setWebhook`, validado no header. |
-| Secret | `TUYA_CLIENT_ID` | Access ID do projeto Tuya IoT. |
-| Secret | `TUYA_CLIENT_SECRET` | Access Secret do projeto Tuya IoT. |
-| Secret | `TUYA_DEVICE_ID` | ID do dispositivo Tuya que liga o PC (`switch_1`). |
-| Secret | `ALLOWED_USERS_JSON` | Allowlist inicial: `{"<from.id>":"<perfil>"}`. |
+| Variable | `AWS_REGION` | AWS region (default `sa-east-1`). |
+| Variable | `TUYA_BASE_URL` | Tuya Western America endpoint (`https://openapi.tuyaus.com`). |
+| Secret | `AWS_ACCESS_KEY_ID` | AWS credential for `terraform plan` in CI. |
+| Secret | `AWS_SECRET_ACCESS_KEY` | AWS credential for `terraform plan` in CI. |
+| Secret | `TELEGRAM_BOT_TOKEN` | Bot token (BotFather). |
+| Secret | `TELEGRAM_WEBHOOK_SECRET` | `setWebhook` `secret_token`, validated in the header. |
+| Secret | `TUYA_CLIENT_ID` | Tuya IoT project Access ID. |
+| Secret | `TUYA_CLIENT_SECRET` | Tuya IoT project Access Secret. |
+| Secret | `TUYA_DEVICE_ID` | Tuya device ID that powers on the PC (`switch_1`). |
+| Secret | `ALLOWED_USERS_JSON` | Initial allowlist: `{"<from.id>":"<profile>"}`. |
 
 ```bash
 gh variable set AWS_REGION --body "sa-east-1" --repo <owner>/<repo>
@@ -130,13 +130,12 @@ gh secret set TELEGRAM_BOT_TOKEN --repo <owner>/<repo>
 gh secret set TELEGRAM_WEBHOOK_SECRET --repo <owner>/<repo>
 ```
 
-> Nunca commite valores reais: `.env`, `*.tfvars` e `*.tfstate*` estão no `.gitignore`.
+> Never commit real values: `.env`, `*.tfvars` and `*.tfstate*` are in `.gitignore`.
 
 ## Deploy
 
-Pré-requisitos: Terraform ≥ 1.9, credenciais AWS com permissão para criar Lambda,
-Function URL, SQS, SSM, IAM e CloudWatch Logs, projeto Tuya (Western America) e bot do
-Telegram.
+Prerequisites: Terraform ≥ 1.9, AWS credentials allowed to create Lambda, Function URL,
+SQS, SSM, IAM and CloudWatch Logs, a Tuya project (Western America) and a Telegram bot.
 
 ```bash
 export TF_VAR_telegram_bot_token="<token>"
@@ -145,7 +144,7 @@ export TF_VAR_tuya_client_id="<access-id>"
 export TF_VAR_tuya_client_secret="<access-secret>"
 export TF_VAR_tuya_device_id="<device-id>"
 export TF_VAR_allowed_users_json='{"12345678":"admin"}'
-# Opcionais (padrões): TF_VAR_aws_region=sa-east-1, TF_VAR_tuya_base_url=https://openapi.tuyaus.com
+# Optional (defaults): TF_VAR_aws_region=sa-east-1, TF_VAR_tuya_base_url=https://openapi.tuyaus.com
 
 terraform -chdir=infra init
 terraform -chdir=infra validate
@@ -155,7 +154,7 @@ terraform -chdir=infra apply
 terraform -chdir=infra output -raw lambda_function_url
 ```
 
-Registre o webhook no Telegram com a Function URL e o mesmo `secret_token`:
+Register the Telegram webhook with the Function URL and the same `secret_token`:
 
 ```bash
 FUNCTION_URL=$(terraform -chdir=infra output -raw lambda_function_url)
@@ -167,7 +166,7 @@ curl -sS -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
 curl -sS "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo"
 ```
 
-Inspecione a fila (atenção: `receive-message` consome a mensagem):
+Inspect the queue (note: `receive-message` consumes the message):
 
 ```bash
 aws sqs receive-message \
@@ -175,28 +174,27 @@ aws sqs receive-message \
   --wait-time-seconds 10 --max-number-of-messages 1 --region sa-east-1
 ```
 
-## Testes locais
+## Local tests
 
 ```bash
 python -m venv .venv
 .venv/Scripts/python -m pip install -r requirements-dev.txt   # Windows
 .venv/bin/python -m pip install -r requirements-dev.txt       # Linux/macOS
-.venv/Scripts/python -m pytest                                # 89 testes, sem rede/AWS
+.venv/Scripts/python -m pytest                                # 89 tests, no network/AWS
 ```
 
 ## CI/CD
 
-O workflow [`.github/workflows/terraform.yml`](.github/workflows/terraform.yml) roda em
-PRs para `main`: `pytest` (Python 3.13), `terraform fmt -check -recursive`,
-`terraform init`, `terraform validate` e `terraform plan`, usando as Variables/Secrets
-acima.
+The workflow [`.github/workflows/terraform.yml`](.github/workflows/terraform.yml) runs on
+PRs to `main`: `pytest` (Python 3.13), `terraform fmt -check -recursive`,
+`terraform init`, `terraform validate` and `terraform plan`, using the Variables/Secrets
+listed above.
 
-## Próximos passos
+## Next steps
 
-- Implementar o **agente local (Windows)** que consome `harpy-bot-queue` com long polling
-  e trata o payload `v=1`.
-- Testar o fluxo real de mensagem no Telegram (incluindo o caminho de PC desligado →
-  ligar + aviso).
+- Implement the **local (Windows) agent** that consumes `harpy-bot-queue` with long
+  polling and handles the `v=1` payload.
+- Test the real Telegram message flow (including the PC-off path → power on + notice).
 
-Para detalhes de arquitetura, restrições de custo zero e convenções de desenvolvimento,
-veja **[AGENTS.md](AGENTS.md)**.
+For architecture details, zero-cost constraints and development conventions, see
+**[AGENTS.md](AGENTS.md)**.

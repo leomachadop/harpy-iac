@@ -1,127 +1,126 @@
-# HarpyBot — Infraestrutura (`harpy-iac`)
+# HarpyBot — Infrastructure (`harpy-iac`)
 
-Proxy serverless na AWS para o bot do Telegram `@HarpyBot`. A Lambda intercepta as
-mensagens via webhook, valida usuários permitidos de forma **dinâmica** (SSM Parameter
-Store), liga o PC de casa sob demanda via **Tuya Cloud API (Smart Life)** caso esteja
-desligado e enfileira a mensagem no **Amazon SQS** para o agente local (Windows)
-consumir.
+Serverless AWS proxy for the `@HarpyBot` Telegram bot. The Lambda intercepts messages
+through the webhook, validates allowed users **dynamically** (SSM Parameter Store),
+powers on the home PC on demand via the **Tuya Cloud API (Smart Life)** when it is off,
+and enqueues the message in **Amazon SQS** for the local (Windows) agent to consume.
 
-## Arquitetura
+## Architecture
 
 ```
 Telegram (@HarpyBot)
-   │  POST + header X-Telegram-Bot-Api-Secret-Token
+   │  POST + X-Telegram-Bot-Api-Secret-Token header
    ▼
-Lambda Function URL (authorization_type = NONE — sem API Gateway)
+Lambda Function URL (authorization_type = NONE — no API Gateway)
    │
    ▼
-Lambda harpy-bot-webhook (python3.13, 128 MB, fora de VPC)
+Lambda harpy-bot-webhook (python3.13, 128 MB, outside VPC)
    ├─ SSM Parameter Store (Standard)
-   │    ├─ /harpy-bot/telegram-webhook-secret  (SecureString) → valida o header (403 se inválido)
-   │    └─ /harpy-bot/allowed-users            (String, JSON) → allowlist dinâmica, cache de 60s
+   │    ├─ /harpy-bot/telegram-webhook-secret  (SecureString) → validates the header (403 if invalid)
+   │    └─ /harpy-bot/allowed-users            (String, JSON) → dynamic allowlist, 60s cache
    ├─ Tuya Cloud API (Western America, HMAC-SHA256)
-   │    └─ switch_1 == false → liga o PC + avisa no Telegram (~30s)
-   ├─ Telegram Bot API (sendMessage) — somente quando o PC estava desligado
-   └─ SQS harpy-bot-queue (Standard) — payload versionado v=1
+   │    └─ switch_1 == false → turns the PC on + notifies on Telegram (~30s)
+   ├─ Telegram Bot API (sendMessage) — only when the PC was off
+   └─ SQS harpy-bot-queue (Standard) — versioned payload v=1
                                         │
                                         ▼
-                      Agente local (Windows) — consumidor SQS
+                      Local agent (Windows) — SQS consumer
 ```
 
-### Estrutura do repositório
+### Repository structure
 
 ```
-README.md                         # visão geral e guia rápido
-AGENTS.md                         # este documento (arquitetura, convenções e operação)
-pytest.ini                        # configuração do pytest
-requirements-dev.txt              # dependências apenas de teste (pytest, boto3)
+README.md                         # overview and quick-start guide
+AGENTS.md                         # this document (architecture, conventions and operations)
+pytest.ini                        # pytest configuration
+requirements-dev.txt              # test-only dependencies (pytest, boto3)
 infra/
-  main.tf                         # terraform + provider AWS + default_tags
-  variables.tf                    # variáveis de entrada (com validações)
-  sqs.tf                          # fila harpy-bot-queue
-  ssm.tf                          # parâmetros SSM (allowlist + webhook secret)
-  iam.tf                          # role e policy de permissões mínimas da Lambda
-  lambda.tf                       # Lambda, log group (7 dias), Function URL e permissions
-  outputs.tf                      # Function URL, queue URL, nomes dos parâmetros etc.
-  .terraform.lock.hcl             # lock dos providers (versionado)
+  main.tf                         # terraform + AWS provider + default_tags
+  variables.tf                    # input variables (with validations)
+  sqs.tf                          # harpy-bot-queue
+  ssm.tf                          # SSM parameters (allowlist + webhook secret)
+  iam.tf                          # Lambda role and least-privilege policy
+  lambda.tf                       # Lambda, log group (7 days), Function URL and permissions
+  outputs.tf                      # Function URL, queue URL, parameter names, etc.
+  .terraform.lock.hcl             # provider lock file (versioned)
 src/webhook/
   handler.py                      # entrypoint handler.lambda_handler
-  users_store.py                  # cache TTL de parâmetros SSM + allowlist dinâmica
-  tuya_client.py                  # cliente Tuya (HMAC-SHA256, token, switch_1)
-  tests/                          # testes unitários (pytest) com fakes, sem rede/AWS
-.github/workflows/terraform.yml   # CI: fmt, validate, pytest e plan em PRs para main
+  users_store.py                  # SSM parameter TTL cache + dynamic allowlist
+  tuya_client.py                  # Tuya client (HMAC-SHA256, token, switch_1)
+  tests/                          # unit tests (pytest) with fakes, no network/AWS
+.github/workflows/terraform.yml   # CI: fmt, validate, pytest and plan on PRs to main
 ```
 
-## Restrições obrigatórias de custo (US$ 0,00 — AWS Always Free)
+## Mandatory cost constraints (US$ 0.00 — AWS Always Free)
 
-Estas restrições **não podem ser quebradas** sem revisão explícita de custo:
+These constraints **must not be broken** without an explicit cost review:
 
-- **Nunca usar API Gateway** — o endpoint é uma Lambda Function URL com
+- **Never use API Gateway** — the endpoint is a Lambda Function URL with
   `authorization_type = "NONE"`.
-- **Nunca usar AWS Secrets Manager** — configuração/secrets ficam no SSM Parameter Store
-  tier **Standard** (`String` / `SecureString`).
-- **Sem VPC e sem NAT Gateway** — a Lambda roda fora de VPC.
-- **SQS Standard** `harpy-bot-queue` (sem FIFO; long polling de 20s no consumidor).
-- **CloudWatch Log Group com retenção máxima de 7 dias** (`log_retention_days` é validado
-  para `1..7`).
-- **Lambda Python 3.13** usando apenas biblioteca padrão (`urllib`, `hmac`, `hashlib`,
-  `json`, etc.) + `boto3` (nativo do runtime). Não adicionar layers/dependências externas
-  ao runtime.
-- **Sem recursos pagos extras**: nada de X-Ray, Provisioned Concurrency, WAF, KMS CMK,
-  backend remoto em S3 (o estado do Terraform é local; não versionar `*.tfstate`).
-- **Região AWS configurável** via `aws_region` (padrão `sa-east-1`).
+- **Never use AWS Secrets Manager** — configuration/secrets live in the SSM Parameter
+  Store **Standard** tier (`String` / `SecureString`).
+- **No VPC and no NAT Gateway** — the Lambda runs outside a VPC.
+- **SQS Standard** `harpy-bot-queue` (no FIFO; 20s long polling on the consumer).
+- **CloudWatch Log Group with at most 7 days retention** (`log_retention_days` is validated
+  to `1..7`).
+- **Lambda Python 3.13** using only the standard library (`urllib`, `hmac`, `hashlib`,
+  `json`, etc.) + `boto3` (built into the runtime). Do not add layers/external
+  dependencies to the runtime.
+- **No extra paid resources**: no X-Ray, Provisioned Concurrency, WAF, KMS CMK, or an S3
+  remote backend (Terraform state is local; never version `*.tfstate`).
+- **Configurable AWS region** via `aws_region` (default `sa-east-1`).
 
-## Lambda webhook (`src/webhook/`)
+## Webhook Lambda (`src/webhook/`)
 
-Arquivos:
+Files:
 
-- `handler.py` — orquestra validação de origem, filtro de mensagem, allowlist, Tuya,
-  aviso no Telegram e enfileiramento no SQS.
-- `users_store.py` — `CachedParameter` (cache em memória com TTL para um parâmetro SSM) e
-  `UsersStore` (allowlist dinâmica e resolução de perfil).
-- `tuya_client.py` — `TuyaClient` com assinatura HMAC-SHA256 oficial, cache de token e
-  leitura/comando do `switch_1`.
+- `handler.py` — orchestrates origin validation, message filtering, allowlist, Tuya,
+  Telegram notice and SQS enqueueing.
+- `users_store.py` — `CachedParameter` (in-memory TTL cache for a single SSM parameter)
+  and `UsersStore` (dynamic allowlist and profile resolution).
+- `tuya_client.py` — `TuyaClient` with the official HMAC-SHA256 signature, token cache and
+  `switch_1` read/command.
 
-### Regras de negócio e segurança
+### Business and security rules
 
-1. **Validação de origem** — o header `X-Telegram-Bot-Api-Secret-Token` é comparado em
-   tempo constante (`hmac.compare_digest`) com o valor de
-   `/harpy-bot/telegram-webhook-secret` no SSM (cache de 60s).
-   - Header ausente ou inválido → `403 Forbidden` com `{"ok": false}`, sem side-effects.
-   - Falha ao ler o segredo no SSM → exceção capturada, logada (tipo + status) e `200 OK`
-     sem side-effects.
-2. **Allowlist dinâmica por `from.id`** — nunca fixar IDs em código. A lista é lida de
-   `/harpy-bot/allowed-users` (JSON) com cache em memória de **60 segundos**.
-   - `from.id` (inteiro) fora do JSON → ignorar silenciosamente e retornar `200 OK`.
-   - `chat.type` `group` ou `supergroup` (com `from.id` na allowlist) → perfil `casa`.
-   - `chat.type` `private` → perfil igual ao valor associado ao ID no JSON (ex.: `admin`,
-     `guest`). Um valor `"casa"` no JSON também é permitido.
-3. **Filtro de mensagem** — processar apenas updates com `message.text` (string). Foto,
-   sticker, documento, legenda, `edited_message`, `callback_query`, `channel_post`, etc.
-   → `200 OK` imediato, sem side-effects. Mensagens malformadas (sem `from.id` inteiro,
-   `chat.id`, `chat.type` ou `message_id`) também são ignoradas com `200 OK`.
-4. **Privacidade nos logs** — nunca logar texto de mensagem, `chat_id`, IDs de usuário,
-   tokens ou secrets. Em erros, logar apenas `action`, tipo da exceção e `status_code`
-   (HTTP ou código de negócio da Tuya). Não logar `str(exc)` nem tracebacks.
-5. **Tuya Cloud API (`tuya_client.py`)** — região Western America
-   (`https://openapi.tuyaus.com`, configurável por `TUYA_BASE_URL`).
-   - Assinatura oficial HMAC-SHA256:
-     `stringToSign = METHOD + "\n" + sha256(body) + "\n\n" + path(+query ordenada)`;
-     `sign = HMAC-SHA256(client_id + access_token + t + stringToSign, secret)` em hex
-     maiúsculo. Token em `GET /v1.0/token?grant_type=1` (cache em memória; renovado 60s
-     antes de expirar e em `code == 1010`).
-   - Status: `GET /v1.0/devices/{device_id}/status` → procura `switch_1`.
-   - Se `switch_1 == false`: `POST /v1.0/devices/{device_id}/commands` com
-     `{"commands": [{"code": "switch_1", "value": true}]}` e envia mensagem no Telegram
-     avisando que o PC está ligando (~30s). Se `switch_1 == true`: **não** avisa.
-6. **Enfileiramento** — sempre enviar para o SQS o payload versionado abaixo (mesmo que
-   Tuya ou o aviso no Telegram falhem).
-7. **Comportamento de erro** — qualquer exceção (SSM, Tuya, Telegram, SQS, env vars) é
-   capturada e logada com tipo + status code; a Lambda **sempre responde `200 OK`** ao
-   Telegram, exceto segredo inválido/ausente (`403 Forbidden`). Requisições não-POST
-   (ex.: health check) retornam `200 OK` sem side-effects.
+1. **Origin validation** — the `X-Telegram-Bot-Api-Secret-Token` header is compared in
+   constant time (`hmac.compare_digest`) against the value at
+   `/harpy-bot/telegram-webhook-secret` in SSM (60s cache).
+   - Missing or invalid header → `403 Forbidden` with `{"ok": false}`, no side effects.
+   - Failure to read the secret from SSM → exception caught, logged (type + status) and
+     `200 OK` with no side effects.
+2. **Dynamic allowlist by `from.id`** — never hardcode IDs. The list is read from
+   `/harpy-bot/allowed-users` (JSON) with a **60-second** in-memory cache.
+   - `from.id` (integer) not in the JSON → silently ignore and return `200 OK`.
+   - `chat.type` `group` or `supergroup` (with `from.id` in the allowlist) → profile `casa`.
+   - `chat.type` `private` → profile equals the value mapped to the ID in the JSON (e.g.,
+     `admin`, `guest`). A `"casa"` value in the JSON is also allowed.
+3. **Message filter** — process only updates containing `message.text` (a string).
+   Photos, stickers, documents, captions, `edited_message`, `callback_query`,
+   `channel_post`, etc. → immediate `200 OK`, no side effects. Malformed messages (missing
+   integer `from.id`, `chat.id`, `chat.type` or `message_id`) are also ignored with `200 OK`.
+4. **Log privacy** — never log message text, `chat_id`, user IDs, tokens or secrets. On
+   errors, log only `action`, exception type and `status_code` (HTTP or Tuya business
+   code). Do not log `str(exc)` or tracebacks.
+5. **Tuya Cloud API (`tuya_client.py`)** — Western America region
+   (`https://openapi.tuyaus.com`, configurable via `TUYA_BASE_URL`).
+   - Official HMAC-SHA256 signature:
+     `stringToSign = METHOD + "\n" + sha256(body) + "\n\n" + path(+sorted query)`;
+     `sign = HMAC-SHA256(client_id + access_token + t + stringToSign, secret)` as
+     uppercase hex. Token at `GET /v1.0/token?grant_type=1` (in-memory cache; refreshed
+     60s before expiry and on `code == 1010`).
+   - Status: `GET /v1.0/devices/{device_id}/status` → look for `switch_1`.
+   - If `switch_1 == false`: `POST /v1.0/devices/{device_id}/commands` with
+     `{"commands": [{"code": "switch_1", "value": true}]}` and send a Telegram message
+     saying the PC is powering on (~30s). If `switch_1 == true`: **no** notice.
+6. **Enqueueing** — always send the versioned payload below to SQS (even if Tuya or the
+   Telegram notice fails).
+7. **Error behaviour** — every exception (SSM, Tuya, Telegram, SQS, env vars) is caught and
+   logged with type + status code; the Lambda **always returns `200 OK`** to Telegram,
+   except for an invalid/missing secret (`403 Forbidden`). Non-POST requests (e.g., health
+   checks) return `200 OK` with no side effects.
 
-### Payload SQS (versionado)
+### SQS payload (versioned)
 
 ```json
 {
@@ -136,22 +135,22 @@ Arquivos:
 }
 ```
 
-| Campo | Descrição |
+| Field | Description |
 |---|---|
-| `v` | Versão do schema do payload (atualmente `1`, constante `PAYLOAD_VERSION`). |
-| `profile` | Perfil resolvido (`casa` para grupo/supergroup; valor do JSON para privado). |
-| `chat_id` | `message.chat.id` (destino da resposta do agente). |
+| `v` | Payload schema version (currently `1`, constant `PAYLOAD_VERSION`). |
+| `profile` | Resolved profile (`casa` for group/supergroup; JSON value for private). |
+| `chat_id` | `message.chat.id` (agent reply destination). |
 | `chat_type` | `message.chat.type` (`private`, `group`, `supergroup`). |
-| `from_id` | `message.from.id` (remetente validado na allowlist). |
+| `from_id` | `message.from.id` (sender validated against the allowlist). |
 | `message_id` | `message.message_id`. |
-| `text` | `message.text` (único tipo de mensagem processado). |
-| `raw_update` | Objeto completo do update do Telegram. |
+| `text` | `message.text` (the only message type processed). |
+| `raw_update` | Complete Telegram update object. |
 
-## Allowlist dinâmica no SSM
+## Dynamic allowlist in SSM
 
-- **Parâmetro:** `/harpy-bot/allowed-users` (`String`, tier `Standard`).
-- **Formato:** objeto JSON `{"<from.id>": "<perfil>"}`, com chaves numéricas em string e
-  valores string não vazios. Exemplo:
+- **Parameter:** `/harpy-bot/allowed-users` (`String`, `Standard` tier).
+- **Format:** JSON object `{"<from.id>": "<profile>"}`, with numeric keys as strings and
+  non-empty string values. Example:
 
 ```json
 {
@@ -160,14 +159,14 @@ Arquivos:
 }
 ```
 
-- **Perfis:** em chats privados o perfil é o valor do JSON; em `group`/`supergroup` o
-  perfil é sempre `casa`.
-- **JSON inválido** (não-objeto, valor vazio/não-string) → exceção capturada, logada pelo
-  tipo, update ignorado com `200 OK`.
-- **Cache:** 60s em memória na Lambda; atualizações no SSM propagam em até 60s, sem
-  deploy nem `terraform apply` (o parâmetro tem `lifecycle { ignore_changes = [value] }`).
+- **Profiles:** in private chats the profile is the JSON value; in `group`/`supergroup`
+  the profile is always `casa`.
+- **Invalid JSON** (non-object, empty/non-string value) → exception caught, logged by type,
+  update ignored with `200 OK`.
+- **Cache:** 60s in the Lambda memory; SSM updates propagate within 60s, with no deploy or
+  `terraform apply` (the parameter has `lifecycle { ignore_changes = [value] }`).
 
-Atualizar usuários:
+Update users:
 
 ```bash
 aws ssm put-parameter \
@@ -178,7 +177,7 @@ aws ssm put-parameter \
   --region sa-east-1
 ```
 
-Conferir o valor atual:
+Check the current value:
 
 ```bash
 aws ssm get-parameter \
@@ -188,42 +187,41 @@ aws ssm get-parameter \
   --region sa-east-1
 ```
 
-## SSM, variáveis de ambiente e IAM
+## SSM, environment variables and IAM
 
-| Recurso | Onde fica | Conteúdo |
+| Resource | Location | Content |
 |---|---|---|
-| `/harpy-bot/allowed-users` | SSM `String` Standard | Allowlist JSON (atualizada fora do Terraform). |
-| `/harpy-bot/telegram-webhook-secret` | SSM `SecureString` Standard | `secret_token` do `setWebhook`; validado no header. |
-| `TELEGRAM_BOT_TOKEN` | env var da Lambda (sensível) | Token do BotFather. |
-| `TUYA_CLIENT_ID`, `TUYA_CLIENT_SECRET`, `TUYA_DEVICE_ID` | env var da Lambda | Credenciais/projeto Tuya (`CLIENT_SECRET` sensível). |
-| `TUYA_BASE_URL` | env var da Lambda (via var Terraform) | `https://openapi.tuyaus.com` (Western America). |
-| `ALLOWED_USERS_PARAM`, `WEBHOOK_SECRET_PARAM`, `SQS_QUEUE_URL`, `TELEGRAM_API_BASE`, `LOG_LEVEL` | env var da Lambda | Preenchidas pelo Terraform. |
+| `/harpy-bot/allowed-users` | SSM `String` Standard | Allowlist JSON (updated outside Terraform). |
+| `/harpy-bot/telegram-webhook-secret` | SSM `SecureString` Standard | `setWebhook` `secret_token`; validated in the header. |
+| `TELEGRAM_BOT_TOKEN` | Lambda env var (sensitive) | BotFather token. |
+| `TUYA_CLIENT_ID`, `TUYA_CLIENT_SECRET`, `TUYA_DEVICE_ID` | Lambda env var | Tuya project credentials (`CLIENT_SECRET` sensitive). |
+| `TUYA_BASE_URL` | Lambda env var (via Terraform var) | `https://openapi.tuyaus.com` (Western America). |
+| `ALLOWED_USERS_PARAM`, `WEBHOOK_SECRET_PARAM`, `SQS_QUEUE_URL`, `TELEGRAM_API_BASE`, `LOG_LEVEL` | Lambda env var | Set by Terraform. |
 
-**IAM da Lambda (permissões mínimas):**
+**Lambda IAM (least privilege):**
 
-- `ssm:GetParameter` apenas em `/harpy-bot/allowed-users` e
+- `ssm:GetParameter` only on `/harpy-bot/allowed-users` and
   `/harpy-bot/telegram-webhook-secret`;
-- `sqs:SendMessage` apenas na fila `harpy-bot-queue`;
-- `logs:CreateLogStream` e `logs:PutLogEvents` apenas no log group da própria Lambda.
+- `sqs:SendMessage` only on the `harpy-bot-queue` queue;
+- `logs:CreateLogStream` and `logs:PutLogEvents` only on the Lambda's own log group.
 
-Nada de `ssm:*`, `ssm:GetParametersByPath`, `sqs:*`, `kms:*` ou políticas gerenciadas
-amplas.
+No `ssm:*`, `ssm:GetParametersByPath`, `sqs:*`, `kms:*` or broad managed policies.
 
 ## Terraform (`infra/`)
 
-- Provider AWS `~> 6.0`, provider `archive` `~> 2.4`, Terraform `>= 1.9.0`.
-- Estado local (sem backend remoto para manter custo zero). `*.tfstate*` e `*.tfvars`
-  estão no `.gitignore` — **nunca commitar**.
-- Variáveis definidas em `variables.tf`: `aws_region` (default `sa-east-1`),
+- AWS provider `~> 6.0`, `archive` provider `~> 2.4`, Terraform `>= 1.9.0`.
+- Local state (no remote backend to keep cost at zero). `*.tfstate*` and `*.tfvars` are
+  in `.gitignore` — **never commit** them.
+- Variables defined in `variables.tf`: `aws_region` (default `sa-east-1`),
   `project_name` (default `harpy-bot`), `telegram_bot_token`, `telegram_webhook_secret`,
   `tuya_base_url` (default `https://openapi.tuyaus.com`), `tuya_client_id`,
   `tuya_client_secret`, `tuya_device_id`, `allowed_users_json`, `log_retention_days`
-  (default 7, máximo 7).
-- Outputs em `outputs.tf`: `lambda_function_url` (obrigatório), `lambda_function_name`,
+  (default 7, max 7).
+- Outputs in `outputs.tf`: `lambda_function_url` (required), `lambda_function_name`,
   `sqs_queue_url`, `sqs_queue_arn`, `allowed_users_parameter_name`,
   `webhook_secret_parameter_name`, `aws_region`.
 
-Comandos:
+Commands:
 
 ```bash
 terraform -chdir=infra fmt -recursive
@@ -235,8 +233,8 @@ terraform -chdir=infra apply
 terraform -chdir=infra output -raw lambda_function_url
 ```
 
-Para `plan`/`apply` local, exporte as variáveis sensíveis via `TF_VAR_*` (ou um
-`terraform.tfvars` local não versionado):
+For local `plan`/`apply`, export sensitive variables via `TF_VAR_*` (or a local,
+unversioned `terraform.tfvars`):
 
 ```bash
 export TF_VAR_telegram_bot_token=...
@@ -247,19 +245,18 @@ export TF_VAR_tuya_device_id=...
 export TF_VAR_allowed_users_json='{"12345678":"admin"}'
 ```
 
-## Testes (`pytest`)
+## Tests (`pytest`)
 
-- Testes em `src/webhook/tests/` (`test_handler.py`, `test_users_store.py`,
-  `test_tuya_client.py`); fakes e builders em `src/webhook/tests/helpers.py`.
-- Os testes não acessam rede, AWS nem Telegram: usam fakes injetados em
-  `handler.set_dependencies(...)`, `FakeSsmClient`, `FakeSqsClient`, `FakeTuya` e
+- Tests in `src/webhook/tests/` (`test_handler.py`, `test_users_store.py`,
+  `test_tuya_client.py`); fakes and builders in `src/webhook/tests/helpers.py`.
+- The tests do not access the network, AWS or Telegram: they use fakes injected through
+  `handler.set_dependencies(...)`, `FakeSsmClient`, `FakeSqsClient`, `FakeTuya` and
   `FakeUrlOpen`.
-- Cobertura: validação de segredo (403/200), header case-insensitive, método HTTP,
-  body JSON/base64, filtro `message.text`, allowlist/perfis, cache TTL 60s, assinatura
-  HMAC-SHA256 da Tuya (token/status/commands), token cache/refresh/1010, `switch_1`
-  on/off, aviso no Telegram só quando desligado, payload SQS versionado, falhas de
-  SSM/Tuya/Telegram/SQS sempre retornando 200, logs sem texto/tokens/secrets e wiring de
-  env vars.
+- Coverage: secret validation (403/200), case-insensitive header, HTTP method,
+  JSON/base64 body, `message.text` filter, allowlist/profiles, 60s TTL cache, Tuya
+  HMAC-SHA256 signature (token/status/commands), token cache/refresh/1010, `switch_1`
+  on/off, Telegram notice only when off, versioned SQS payload, SSM/Tuya/Telegram/SQS
+  failures always returning 200, logs free of text/tokens/secrets, and env var wiring.
 
 ```bash
 python -m venv .venv
@@ -268,32 +265,32 @@ python -m venv .venv
 # Linux/macOS: .venv/bin/python -m pytest
 ```
 
-Qualquer comportamento novo deve vir acompanhado de teste. Não introduza dependências de
-runtime além da stdlib + `boto3`.
+Every new behaviour must come with tests. Do not introduce runtime dependencies beyond
+the standard library + `boto3`.
 
-## CI/CD e configuração do GitHub
+## CI/CD and GitHub configuration
 
-`.github/workflows/terraform.yml` roda em **PRs para `main`**:
+`.github/workflows/terraform.yml` runs on **PRs to `main`**:
 
-1. **Pytest** — Python 3.13, instala `requirements-dev.txt` e roda `python -m pytest`.
+1. **Pytest** — Python 3.13, installs `requirements-dev.txt` and runs `python -m pytest`.
 2. **Terraform** — `terraform fmt -check -recursive`, `terraform init`,
-   `terraform validate` e `terraform plan` em `infra/`, com as variáveis vindas de
-   Variables/Secrets do repositório (`TF_VAR_*`).
+   `terraform validate` and `terraform plan` in `infra/`, with variables coming from the
+   repository Variables/Secrets (`TF_VAR_*`).
 
-### Variables e Secrets do repositório (`leomachadop/harpy-iac`)
+### Repository Variables and Secrets (`leomachadop/harpy-iac`)
 
-| Tipo | Nome | Uso |
+| Type | Name | Purpose |
 |---|---|---|
-| Variable | `AWS_REGION` | Região AWS (`sa-east-1`) → `TF_VAR_aws_region` e `AWS_REGION`. |
-| Variable | `TUYA_BASE_URL` | Endpoint Tuya (`https://openapi.tuyaus.com`) → `TF_VAR_tuya_base_url`. |
-| Secret | `AWS_ACCESS_KEY_ID` | Credencial AWS para o `terraform plan`. |
-| Secret | `AWS_SECRET_ACCESS_KEY` | Credencial AWS para o `terraform plan`. |
-| Secret | `TELEGRAM_BOT_TOKEN` | Token do bot → `TF_VAR_telegram_bot_token`. |
-| Secret | `TELEGRAM_WEBHOOK_SECRET` | `secret_token` do webhook → `TF_VAR_telegram_webhook_secret`. |
-| Secret | `TUYA_CLIENT_ID` | Access ID Tuya → `TF_VAR_tuya_client_id`. |
-| Secret | `TUYA_CLIENT_SECRET` | Access Secret Tuya → `TF_VAR_tuya_client_secret`. |
-| Secret | `TUYA_DEVICE_ID` | ID do dispositivo Tuya → `TF_VAR_tuya_device_id`. |
-| Secret | `ALLOWED_USERS_JSON` | Allowlist inicial → `TF_VAR_allowed_users_json`. |
+| Variable | `AWS_REGION` | AWS region (`sa-east-1`) → `TF_VAR_aws_region` and `AWS_REGION`. |
+| Variable | `TUYA_BASE_URL` | Tuya endpoint (`https://openapi.tuyaus.com`) → `TF_VAR_tuya_base_url`. |
+| Secret | `AWS_ACCESS_KEY_ID` | AWS credential for `terraform plan`. |
+| Secret | `AWS_SECRET_ACCESS_KEY` | AWS credential for `terraform plan`. |
+| Secret | `TELEGRAM_BOT_TOKEN` | Bot token → `TF_VAR_telegram_bot_token`. |
+| Secret | `TELEGRAM_WEBHOOK_SECRET` | Webhook `secret_token` → `TF_VAR_telegram_webhook_secret`. |
+| Secret | `TUYA_CLIENT_ID` | Tuya Access ID → `TF_VAR_tuya_client_id`. |
+| Secret | `TUYA_CLIENT_SECRET` | Tuya Access Secret → `TF_VAR_tuya_client_secret`. |
+| Secret | `TUYA_DEVICE_ID` | Tuya device ID → `TF_VAR_tuya_device_id`. |
+| Secret | `ALLOWED_USERS_JSON` | Initial allowlist → `TF_VAR_allowed_users_json`. |
 
 ```bash
 gh variable set AWS_REGION --body "sa-east-1" -R leomachadop/harpy-iac
@@ -301,15 +298,15 @@ gh variable set TUYA_BASE_URL --body "https://openapi.tuyaus.com" -R leomachadop
 gh secret set TELEGRAM_BOT_TOKEN -R leomachadop/harpy-iac
 ```
 
-> Enquanto os Secrets estiverem com placeholders, o job `Terraform` falhará no passo
-> `terraform plan` (credenciais AWS inválidas); `fmt`, `validate` e `Pytest` passam.
+> While the Secrets hold placeholders, the `Terraform` job fails at the `terraform plan`
+> step (invalid AWS credentials); `fmt`, `validate` and `Pytest` still pass.
 
-## Operação — próximos passos
+## Operations — next steps
 
-1. **Preencher os Secrets reais** (`gh secret set ...`) e aplicar a infraestrutura
-   (`terraform -chdir=infra apply` com credenciais AWS de um usuário IAM com permissão
-   para criar Lambda, Function URL, SQS, SSM, IAM e CloudWatch Logs).
-2. **Registrar o webhook no Telegram** usando a Function URL:
+1. **Fill in the real Secrets** (`gh secret set ...`) and apply the infrastructure
+   (`terraform -chdir=infra apply` with AWS credentials from an IAM user allowed to create
+   Lambda, Function URL, SQS, SSM, IAM and CloudWatch Logs).
+2. **Register the Telegram webhook** using the Function URL:
 
    ```bash
    FUNCTION_URL=$(terraform -chdir=infra output -raw lambda_function_url)
@@ -321,10 +318,10 @@ gh secret set TELEGRAM_BOT_TOKEN -R leomachadop/harpy-iac
    curl -sS "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo"
    ```
 
-3. **Atualizar usuários permitidos** via `aws ssm put-parameter --overwrite` (seção
-   "Allowlist dinâmica no SSM"); a Lambda propaga em até 60s.
-4. **Validar o fluxo**: enviar mensagem de um usuário permitido, conferir o aviso de PC
-   ligando (~30s) quando o `switch_1` estava desligado e inspecionar a fila:
+3. **Update allowed users** via `aws ssm put-parameter --overwrite` (see "Dynamic
+   allowlist in SSM"); the Lambda picks it up within 60s.
+4. **Validate the flow**: send a message from an allowed user, check the PC powering-on
+   notice (~30s) when `switch_1` was off, and inspect the queue:
 
    ```bash
    aws sqs receive-message \
@@ -334,19 +331,22 @@ gh secret set TELEGRAM_BOT_TOKEN -R leomachadop/harpy-iac
      --region sa-east-1
    ```
 
-5. **Agente local (Windows)**: consumir `harpy-bot-queue` com long polling
-   (`receive_wait_time_seconds = 20`) e tratar o payload `v=1`.
+5. **Local agent (Windows)**: consume `harpy-bot-queue` with long polling
+   (`receive_wait_time_seconds = 20`) and handle the `v=1` payload.
 
-## Convenções
+## Conventions
 
-- **Branches/PRs:** criar branches a partir de `main` (ex.: `feat/...`, `fix/...`) e abrir
-  PR para `main`; o CI valida o PR.
+- **Branches/PRs:** create branches from `main` (e.g., `feat/...`, `fix/...`) and open a
+  PR to `main`; CI validates the PR.
 - **Commits:** Conventional Commits (`feat`, `fix`, `test`, `ci`, `docs`, `chore`).
-- **Python:** stdlib + `boto3` apenas no runtime; type hints e `from __future__ import
-  annotations`; docstrings/comentários em português; manter funções puras/injetáveis
-  para facilitar os testes; nunca logar dados sensíveis.
-- **Terraform:** sempre rodar `terraform fmt -recursive` antes de commitar; manter o
-  lock file versionado; nomes de recursos com prefixo `var.project_name`; tags via
-  `default_tags`; qualquer recurso novo deve respeitar as restrições de custo zero.
-- **Segurança:** nunca commitar `.venv/`, `build/`, `*.zip`, `*.tfstate*`,
-  `*.tfvars`/`*.tfvars.json` nem secrets reais.
+- **Language:** all repository content (docs, comments, docstrings, log/error messages,
+  Terraform descriptions and test data) is written in **English**. The `"casa"` profile
+  value is a business identifier from the specification and must remain `"casa"`.
+- **Python:** standard library + `boto3` only at runtime; type hints and
+  `from __future__ import annotations`; keep functions pure/injectable to ease testing;
+  never log sensitive data.
+- **Terraform:** always run `terraform fmt -recursive` before committing; keep the lock
+  file versioned; resource names prefixed with `var.project_name`; tags via
+  `default_tags`; every new resource must respect the zero-cost constraints.
+- **Security:** never commit `.venv/`, `build/`, `*.zip`, `*.tfstate*`,
+  `*.tfvars`/`*.tfvars.json` or real secrets.
