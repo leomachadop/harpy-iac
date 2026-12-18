@@ -12,14 +12,14 @@ data "aws_iam_policy_document" "lambda_assume_role" {
 
 resource "aws_iam_role" "webhook" {
   name               = "${var.project_name}-webhook-role"
-  description        = "Role da Lambda webhook do HarpyBot."
+  description        = "Role for the HarpyBot webhook Lambda."
   assume_role_policy = data.aws_iam_policy_document.lambda_assume_role.json
 }
 
-# Permissoes minimas:
-# - ssm:GetParameter apenas nos 2 parametros usados pela Lambda
-# - sqs:SendMessage apenas na fila harpy-bot-queue
-# - logs:CreateLogStream/PutLogEvents apenas no log group da propria Lambda
+# Least-privilege permissions:
+# - ssm:GetParameter only on the 2 parameters used by the Lambda
+# - sqs:SendMessage only on the harpy-bot-queue queue
+# - logs:CreateLogStream/PutLogEvents only on the Lambda's own log group
 data "aws_iam_policy_document" "webhook" {
   statement {
     sid     = "ReadSsmParameters"

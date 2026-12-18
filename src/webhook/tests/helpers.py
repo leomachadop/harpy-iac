@@ -1,4 +1,4 @@
-"""Fakes e builders compartilhados pelos testes da Lambda webhook."""
+"""Shared fakes and builders for the webhook Lambda tests."""
 
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ class FakeTuya:
 
 
 class FakeAwsClientError(Exception):
-    """Simula botocore.exceptions.ClientError (atributo .response com status HTTP)."""
+    """Simulates botocore.exceptions.ClientError (.response attribute with HTTP status)."""
 
     def __init__(self, code: str, http_status: int) -> None:
         super().__init__(f"fake aws error {code}")
@@ -105,7 +105,7 @@ class FakeUrlOpen:
     def __call__(self, request: Any, timeout: float | None = None) -> Any:
         self.requests.append(request)
         if not self.responses:
-            raise AssertionError("HTTP request inesperada")
+            raise AssertionError("unexpected HTTP request")
         result = self.responses.pop(0)
         if isinstance(result, BaseException):
             raise result
@@ -184,7 +184,7 @@ def make_deps(
 
 def make_update(
     *,
-    text: Any = "ola harpy",
+    text: Any = "hello harpy",
     from_id: Any = 111,
     chat_id: Any = 999,
     chat_type: str = "private",

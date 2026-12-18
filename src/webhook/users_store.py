@@ -1,8 +1,8 @@
-"""Leitura e cache da allowlist dinâmica de usuários no SSM Parameter Store.
+"""Read and cache the dynamic user allowlist from SSM Parameter Store.
 
-A allowlist é um JSON no formato {"<from.id>": "<perfil>"} armazenado em um
-parâmetro Standard do SSM (ex.: /harpy-bot/allowed-users). O valor é cacheado
-em memória por 60 segundos para evitar chamadas ao SSM a cada mensagem.
+The allowlist is a JSON object in the format {"<from.id>": "<profile>"} stored in an
+SSM Standard parameter (e.g., /harpy-bot/allowed-users). The value is cached in
+memory for 60 seconds to avoid calling SSM on every message.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ GROUP_PROFILE = "casa"
 
 
 class CachedParameter:
-    """Cache em memória com TTL para um único parâmetro do SSM."""
+    """In-memory TTL cache for a single SSM parameter."""
 
     def __init__(
         self,
@@ -56,12 +56,12 @@ class CachedParameter:
 
 
 class UsersStore:
-    """Resolve o perfil de um usuário a partir da allowlist dinâmica do SSM.
+    """Resolve a user's profile from the dynamic SSM allowlist.
 
-    Regras:
-    - from.id fora do JSON -> retorna None (mensagem ignorada).
-    - chat privado -> retorna o valor do JSON (ex.: "admin", "guest").
-    - grupo/supergroup -> retorna "casa" (o PC de casa é acionado pelo grupo).
+    Rules:
+    - from.id not in the JSON -> returns None (message ignored).
+    - private chat -> returns the JSON value (e.g., "admin", "guest").
+    - group/supergroup -> returns "casa" (the home PC is triggered by the group).
     """
 
     def __init__(

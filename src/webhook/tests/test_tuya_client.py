@@ -176,7 +176,7 @@ def test_token_is_refreshed_after_expiry():
 
     assert client.get_switch_state() is True
 
-    # expire_time=120 com margem de 60s => renova em 60s.
+    # expire_time=120 with a 60s margin => refreshes at 60s.
     clock.advance(59)
     assert client.get_switch_state() is True
     assert get_header(urlopen.requests[2], "access_token") == "token-old"
