@@ -64,12 +64,15 @@ resource "aws_lambda_function_url" "webhook" {
 }
 
 # Function URL com NONE exige as duas permissoes de invocacao publica.
+# depends_on evita AddPermission concorrente com a criacao da Function URL (409).
 resource "aws_lambda_permission" "function_url_invoke_url" {
   statement_id           = "AllowFunctionUrlInvokeUrl"
   action                 = "lambda:InvokeFunctionUrl"
   function_name          = aws_lambda_function.webhook.function_name
   principal              = "*"
   function_url_auth_type = "NONE"
+
+  depends_on = [aws_lambda_function_url.webhook]
 }
 
 resource "aws_lambda_permission" "function_url_invoke_function" {
@@ -78,4 +81,6 @@ resource "aws_lambda_permission" "function_url_invoke_function" {
   function_name            = aws_lambda_function.webhook.function_name
   principal                = "*"
   invoked_via_function_url = true
+
+  depends_on = [aws_lambda_function_url.webhook]
 }
