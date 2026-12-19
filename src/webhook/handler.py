@@ -79,6 +79,7 @@ def _build_dependencies() -> Dependencies:
             ssm_client,
             os.environ["ALLOWED_USERS_PARAM"],
             partner_chat_id=_parse_optional_chat_id(os.environ.get("PARTNER_CHAT_ID")),
+            group_profiles_parameter_name=os.environ.get("GROUP_PROFILES_PARAM") or None,
         ),
         webhook_secret_provider=CachedParameter(
             ssm_client,
@@ -165,6 +166,11 @@ def _handle(event: dict[str, Any]) -> dict[str, Any]:
         logger.info("ignored_malformed_message")
         return _json_response(200, {"ok": True})
 
+    thread_id_valid, message_thread_id = _extract_message_thread_id(message)
+    if not thread_id_valid:
+        logger.info("ignored_malformed_message")
+        return _json_response(200, {"ok": True})
+
     try:
         profile = deps.users_store.resolve_profile(from_id, chat_type, chat_id)
     except Exception as exc:  # noqa: BLE001
@@ -176,7 +182,7 @@ def _handle(event: dict[str, Any]) -> dict[str, Any]:
         return _json_response(200, {"ok": True})
 
     # The power-on notice is best-effort: Tuya/Telegram failures do not block enqueueing.
-    _ensure_pc_awake(deps, chat_id)
+    _ensure_pc_awake(deps, chat_id, message_thread_id)
 
     payload = {
         "v": PAYLOAD_VERSION,
@@ -185,6 +191,7 @@ def _handle(event: dict[str, Any]) -> dict[str, Any]:
         "chat_type": chat_type,
         "from_id": from_id,
         "message_id": message_id,
+        "message_thread_id": message_thread_id,
         "text": text,
         "raw_update": update,
     }
@@ -200,7 +207,9 @@ def _handle(event: dict[str, Any]) -> dict[str, Any]:
     return _json_response(200, {"ok": True})
 
 
-def _ensure_pc_awake(deps: Dependencies, chat_id: int) -> None:
+def _ensure_pc_awake(
+    deps: Dependencies, chat_id: int, message_thread_id: int | None = None
+) -> None:
     try:
         already_on = deps.tuya.ensure_switch_on()
     except Exception as exc:  # noqa: BLE001
@@ -213,15 +222,23 @@ def _ensure_pc_awake(deps: Dependencies, chat_id: int) -> None:
 
     logger.info("pc_power_on_requested")
     try:
-        _send_telegram_message(deps, chat_id, POWER_ON_MESSAGE)
+        _send_telegram_message(deps, chat_id, POWER_ON_MESSAGE, message_thread_id)
         logger.info("telegram_power_on_notice_sent")
     except Exception as exc:  # noqa: BLE001
         _log_failure("telegram_send_message", exc)
 
 
-def _send_telegram_message(deps: Dependencies, chat_id: int, text: str) -> None:
+def _send_telegram_message(
+    deps: Dependencies,
+    chat_id: int,
+    text: str,
+    message_thread_id: int | None = None,
+) -> None:
     url = f"{deps.telegram_api_base.rstrip('/')}/bot{deps.bot_token}/sendMessage"
-    body = json.dumps({"chat_id": chat_id, "text": text}).encode("utf-8")
+    payload: dict[str, Any] = {"chat_id": chat_id, "text": text}
+    if message_thread_id is not None:
+        payload["message_thread_id"] = message_thread_id
+    body = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
         url,
         data=body,
@@ -295,6 +312,16 @@ def _extract_from_id(message: dict[str, Any]) -> int | None:
         return None
     user_id = sender.get("id")
     return user_id if _is_int(user_id) else None
+
+
+def _extract_message_thread_id(message: dict[str, Any]) -> tuple[bool, int | None]:
+    """Return ``(is_valid, message_thread_id)`` for the optional forum topic id."""
+    raw = message.get("message_thread_id")
+    if raw is None:
+        return True, None
+    if _is_int(raw) and raw > 0:
+        return True, raw
+    return False, None
 
 
 def _is_int(value: Any) -> bool:

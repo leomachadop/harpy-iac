@@ -8,6 +8,7 @@ import handler
 import tuya_client
 from helpers import (
     ALLOWED_USERS_PARAM,
+    GROUP_PROFILES_PARAM,
     TEST_BOT_TOKEN,
     TEST_QUEUE_URL,
     TEST_WEBHOOK_SECRET,
@@ -55,6 +56,7 @@ def test_valid_private_user_enqueues_versioned_payload():
         "chat_type": "private",
         "from_id": 111,
         "message_id": 42,
+        "message_thread_id": None,
         "text": "good morning",
         "raw_update": update,
     }
@@ -105,6 +107,7 @@ def test_partner_private_chat_routes_to_partner_profile():
         "chat_type": "private",
         "from_id": 555,
         "message_id": 77,
+        "message_thread_id": None,
         "text": "good evening",
         "raw_update": update,
     }
@@ -162,6 +165,162 @@ def test_unknown_user_is_ignored_silently():
     assert harness.tuya.ensure_calls == 0
     assert harness.sqs.sent == []
     assert harness.urlopen.requests == []
+
+
+# --- Forum topics (message_thread_id) ---
+
+
+def test_forum_topic_message_enqueues_message_thread_id():
+    harness = make_deps(users={"111": "guest"})
+    update = make_update(
+        chat_type="supergroup",
+        chat_id=-100123,
+        from_id=111,
+        text="resumo da agenda",
+        message_overrides={"message_thread_id": 42, "is_topic_message": True},
+    )
+
+    response = invoke(harness, make_event(update))
+
+    assert response["statusCode"] == 200
+    payload = json.loads(harness.sqs.sent[0]["MessageBody"])
+    assert payload["v"] == 1
+    assert payload["profile"] == "casa"
+    assert payload["chat_id"] == -100123
+    assert payload["chat_type"] == "supergroup"
+    assert payload["from_id"] == 111
+    assert payload["message_thread_id"] == 42
+    assert payload["raw_update"] == update
+
+
+@pytest.mark.parametrize("thread_id", [0, -1, "42", True, False, 1.5, [], {}])
+def test_invalid_message_thread_id_is_ignored_as_malformed(thread_id):
+    harness = make_deps(users={"111": "guest"})
+    update = make_update(
+        chat_type="supergroup",
+        chat_id=-100123,
+        from_id=111,
+        text=SENSITIVE_TEXT,
+        message_overrides={"message_thread_id": thread_id},
+    )
+
+    response = invoke(harness, make_event(update))
+
+    assert response["statusCode"] == 200
+    assert body_of(response) == {"ok": True}
+    assert harness.tuya.ensure_calls == 0
+    assert harness.sqs.sent == []
+    assert harness.urlopen.requests == []
+
+
+def test_mapped_supergroup_routes_to_admin_profile():
+    harness = make_deps(
+        users={"111": "admin", "222": "guest"},
+        group_profiles={"-100999": "admin"},
+    )
+    update = make_update(
+        chat_type="supergroup",
+        chat_id=-100999,
+        from_id=111,
+        text="meu topico pessoal",
+        message_overrides={"message_thread_id": 42, "is_topic_message": True},
+    )
+
+    response = invoke(harness, make_event(update))
+
+    assert response["statusCode"] == 200
+    payload = json.loads(harness.sqs.sent[0]["MessageBody"])
+    assert payload["profile"] == "admin"
+    assert payload["chat_type"] == "supergroup"
+    assert payload["chat_id"] == -100999
+    assert payload["from_id"] == 111
+    assert payload["message_thread_id"] == 42
+
+
+def test_mapped_supergroup_ignores_sender_with_other_profile():
+    harness = make_deps(
+        users={"111": "admin", "222": "guest"},
+        group_profiles={"-100999": "admin"},
+    )
+    update = make_update(
+        chat_type="supergroup",
+        chat_id=-100999,
+        from_id=222,
+        text=SENSITIVE_TEXT,
+        message_overrides={"message_thread_id": 42},
+    )
+
+    response = invoke(harness, make_event(update))
+
+    assert response["statusCode"] == 200
+    assert body_of(response) == {"ok": True}
+    assert harness.tuya.ensure_calls == 0
+    assert harness.sqs.sent == []
+    assert harness.urlopen.requests == []
+
+
+def test_unmapped_supergroup_keeps_casa_even_with_group_profiles_configured():
+    harness = make_deps(
+        users={"111": "admin"},
+        group_profiles={"-100999": "admin"},
+    )
+    update = make_update(chat_type="supergroup", chat_id=-100111, from_id=111, text="oi")
+
+    invoke(harness, make_event(update))
+
+    payload = json.loads(harness.sqs.sent[0]["MessageBody"])
+    assert payload["profile"] == "casa"
+    assert payload["message_thread_id"] is None
+
+
+def test_group_profiles_ssm_failure_returns_200_without_side_effects(caplog):
+    caplog.set_level(logging.DEBUG)
+    harness = make_deps(
+        users={"111": "admin"},
+        group_profiles={"-100999": "admin"},
+        ssm_failures={
+            GROUP_PROFILES_PARAM: FakeAwsClientError("ThrottlingException", 400)
+        },
+    )
+    update = make_update(
+        chat_type="supergroup",
+        chat_id=-100999,
+        from_id=111,
+        text=SENSITIVE_TEXT,
+        message_overrides={"message_thread_id": 42},
+    )
+
+    response = invoke(harness, make_event(update))
+
+    assert response["statusCode"] == 200
+    assert body_of(response) == {"ok": True}
+    assert harness.tuya.ensure_calls == 0
+    assert harness.sqs.sent == []
+    assert "action=load_allowed_users" in caplog.text
+    assert "status_code=400" in caplog.text
+    assert str(-100999) not in caplog.text
+    assert SENSITIVE_TEXT not in caplog.text
+
+
+def test_pc_off_power_on_notice_is_sent_in_the_message_thread():
+    harness = make_deps(users={"111": "admin"}, already_on=False)
+    update = make_update(
+        chat_type="supergroup",
+        chat_id=-100999,
+        from_id=111,
+        text="liga o pc",
+        message_overrides={"message_thread_id": 77},
+    )
+
+    response = invoke(harness, make_event(update))
+
+    assert response["statusCode"] == 200
+    telegram_payload = json.loads(
+        harness.urlopen.requests[0].data.decode("utf-8")
+    )
+    assert telegram_payload["chat_id"] == -100999
+    assert telegram_payload["message_thread_id"] == 77
+    assert len(harness.sqs.sent) == 1
 
 
 # --- Origin validation ---
@@ -395,6 +554,7 @@ def test_pc_off_turns_on_notifies_telegram_and_enqueues():
     assert telegram_request.get_method() == "POST"
     telegram_payload = json.loads(telegram_request.data.decode("utf-8"))
     assert telegram_payload["chat_id"] == 555
+    assert "message_thread_id" not in telegram_payload
     assert "30" in telegram_payload["text"]
     assert len(harness.sqs.sent) == 1
 
@@ -663,3 +823,61 @@ def test_build_dependencies_ignores_empty_or_invalid_partner_chat_id(
     if raw_partner_chat_id:
         assert "invalid_partner_chat_id_config" in caplog.text
         assert raw_partner_chat_id not in caplog.text
+
+
+def test_build_dependencies_wires_group_profiles_parameter(monkeypatch):
+    ssm = FakeSsmClient(
+        {
+            ALLOWED_USERS_PARAM: json.dumps({"111": "admin"}),
+            GROUP_PROFILES_PARAM: json.dumps({"-100999": "admin"}),
+            WEBHOOK_SECRET_PARAM: "s3cr3t-value",
+        }
+    )
+    sqs = FakeSqsClient()
+    clients = {"ssm": ssm, "sqs": sqs}
+    monkeypatch.setattr(handler.boto3, "client", lambda service: clients[service])
+    monkeypatch.setenv("ALLOWED_USERS_PARAM", ALLOWED_USERS_PARAM)
+    monkeypatch.setenv("GROUP_PROFILES_PARAM", GROUP_PROFILES_PARAM)
+    monkeypatch.setenv("WEBHOOK_SECRET_PARAM", WEBHOOK_SECRET_PARAM)
+    monkeypatch.setenv("TUYA_CLIENT_ID", "client-id")
+    monkeypatch.setenv("TUYA_CLIENT_SECRET", "client-secret")
+    monkeypatch.setenv("TUYA_DEVICE_ID", "device-id")
+    monkeypatch.setenv("SQS_QUEUE_URL", TEST_QUEUE_URL)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TEST_BOT_TOKEN)
+    monkeypatch.delenv("PARTNER_CHAT_ID", raising=False)
+    monkeypatch.delenv("TUYA_BASE_URL", raising=False)
+    monkeypatch.delenv("TELEGRAM_API_BASE", raising=False)
+
+    deps = handler.get_dependencies()
+
+    assert deps.users_store.resolve_profile(111, "supergroup", -100999) == "admin"
+    assert deps.users_store.resolve_profile(111, "supergroup", -100111) == "casa"
+    assert {"Name": GROUP_PROFILES_PARAM, "WithDecryption": False} in ssm.calls
+
+
+def test_build_dependencies_without_group_profiles_env_disables_mapping(monkeypatch):
+    ssm = FakeSsmClient(
+        {
+            ALLOWED_USERS_PARAM: json.dumps({"111": "admin"}),
+            WEBHOOK_SECRET_PARAM: "s3cr3t-value",
+        }
+    )
+    sqs = FakeSqsClient()
+    clients = {"ssm": ssm, "sqs": sqs}
+    monkeypatch.setattr(handler.boto3, "client", lambda service: clients[service])
+    monkeypatch.setenv("ALLOWED_USERS_PARAM", ALLOWED_USERS_PARAM)
+    monkeypatch.delenv("GROUP_PROFILES_PARAM", raising=False)
+    monkeypatch.setenv("WEBHOOK_SECRET_PARAM", WEBHOOK_SECRET_PARAM)
+    monkeypatch.setenv("TUYA_CLIENT_ID", "client-id")
+    monkeypatch.setenv("TUYA_CLIENT_SECRET", "client-secret")
+    monkeypatch.setenv("TUYA_DEVICE_ID", "device-id")
+    monkeypatch.setenv("SQS_QUEUE_URL", TEST_QUEUE_URL)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TEST_BOT_TOKEN)
+    monkeypatch.delenv("PARTNER_CHAT_ID", raising=False)
+    monkeypatch.delenv("TUYA_BASE_URL", raising=False)
+    monkeypatch.delenv("TELEGRAM_API_BASE", raising=False)
+
+    deps = handler.get_dependencies()
+
+    assert deps.users_store.resolve_profile(111, "supergroup", -100999) == "casa"
+    assert all(call["Name"] != GROUP_PROFILES_PARAM for call in ssm.calls)

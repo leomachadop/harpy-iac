@@ -17,7 +17,8 @@ Lambda Function URL (authorization_type = NONE — no API Gateway)
 Lambda harpy-bot-webhook (python3.13, 128 MB, outside VPC)
    ├─ SSM Parameter Store (Standard)
    │    ├─ /harpy-bot/telegram-webhook-secret  (SecureString) → validates the header (403 if invalid)
-   │    └─ /harpy-bot/allowed-users            (String, JSON) → dynamic allowlist, 60s cache
+   │    ├─ /harpy-bot/allowed-users            (String, JSON) → dynamic allowlist, 60s cache
+   │    └─ /harpy-bot/group-profiles           (String, JSON) → optional chat_id → profile map, 60s cache
    ├─ PARTNER_CHAT_ID (optional env var) → partner private chat routed to profile "partner"
    ├─ Tuya Cloud API (Western America, HMAC-SHA256)
    │    └─ switch_1 == false → turns the PC on + notifies on Telegram (~30s)
@@ -95,17 +96,27 @@ Files:
    is read from `/harpy-bot/allowed-users` (JSON) with a **60-second** in-memory cache.
    - `from.id` (integer) not in the JSON → silently ignore and return `200 OK`, except
      for the configured partner private chat below.
-   - `chat.type` `group` or `supergroup` (with `from.id` in the allowlist) → profile `casa`.
+   - `chat.type` `group` or `supergroup` whose `chat.id` is mapped in the optional
+     `/harpy-bot/group-profiles` parameter (e.g., a private forum mapped to `admin`) →
+     the mapped profile, but only for senders whose own allowlist profile equals it
+     (a group mapped to `"casa"` serves any allowed sender). Other allowlisted senders
+     in a group mapped to a different profile are ignored (no privilege escalation).
+   - other `chat.type` `group` or `supergroup` (with `from.id` in the allowlist) →
+     profile `casa` (fallback for unmapped groups).
    - `chat.type` `private` whose `chat.id` matches the optional `PARTNER_CHAT_ID`
      environment variable → profile `partner`. Empty/unset disables this routing; it
-     never overrides `group`/`supergroup` `casa` routing. A non-integer value is ignored
-     and logged as `invalid_partner_chat_id_config` without the raw value.
+     never overrides `group`/`supergroup` mapping or `casa` fallback. A non-integer value
+     is ignored and logged as `invalid_partner_chat_id_config` without the raw value.
    - other `chat.type` `private` → profile equals the value mapped to the ID in the JSON
      (e.g., `admin`, `guest`, `partner`). A `"casa"` value in the JSON is also allowed.
 3. **Message filter** — process only updates containing `message.text` (a string).
    Photos, stickers, documents, captions, `edited_message`, `callback_query`,
    `channel_post`, etc. → immediate `200 OK`, no side effects. Malformed messages (missing
-   integer `from.id`, `chat.id`, `chat.type` or `message_id`) are also ignored with `200 OK`.
+   integer `from.id`, `chat.id`, `chat.type` or `message_id`, or a `message_thread_id`
+   that is not a positive integer when present) are also ignored with `200 OK`. Forum
+   topics are regular `message` updates in a `supergroup`; `message.message_thread_id`
+   is passed through in the SQS payload and the power-on notice is sent in the same
+   topic.
 4. **Log privacy** — never log message text, `chat_id`, user IDs, tokens or secrets. On
    errors, log only `action`, exception type and `status_code` (HTTP or Tuya business
    code). Do not log `str(exc)` or tracebacks.
@@ -134,9 +145,10 @@ Files:
   "v": 1,
   "profile": "casa",
   "chat_id": 123,
-  "chat_type": "private",
+  "chat_type": "supergroup",
   "from_id": 456,
   "message_id": 789,
+  "message_thread_id": 42,
   "text": "...",
   "raw_update": {}
 }
@@ -145,11 +157,12 @@ Files:
 | Field | Description |
 |---|---|
 | `v` | Payload schema version (currently `1`, constant `PAYLOAD_VERSION`). |
-| `profile` | Resolved profile (`casa` for group/supergroup; `partner` for the configured partner private chat; JSON value for other private chats). |
+| `profile` | Resolved profile (mapped group profile for a chat in `/harpy-bot/group-profiles`; `casa` for other group/supergroup chats; `partner` for the configured partner private chat; JSON value for other private chats). |
 | `chat_id` | `message.chat.id` (agent reply destination). |
 | `chat_type` | `message.chat.type` (`private`, `group`, `supergroup`). |
 | `from_id` | `message.from.id` (sender validated against the allowlist). |
 | `message_id` | `message.message_id`. |
+| `message_thread_id` | Optional `message.message_thread_id` (positive integer) for forum topic messages; `null` for private chats, regular groups and the forum General topic. |
 | `text` | `message.text` (the only message type processed). |
 | `raw_update` | Complete Telegram update object. |
 
@@ -169,11 +182,27 @@ Files:
 
 - **Profiles:** in private chats the profile is the JSON value, except the configured
   partner private chat (`PARTNER_CHAT_ID`) which resolves to `partner`; in
-  `group`/`supergroup` the profile is always `casa`.
+  `group`/`supergroup` the profile is `casa`, unless the chat is mapped in
+  `/harpy-bot/group-profiles`.
 - **Invalid JSON** (non-object, empty/non-string value) → exception caught, logged by type,
   update ignored with `200 OK`.
 - **Cache:** 60s in the Lambda memory; SSM updates propagate within 60s, with no deploy or
   `terraform apply` (the parameter has `lifecycle { ignore_changes = [value] }`).
+
+### Supergroup routing map in SSM
+
+- **Parameter:** `/harpy-bot/group-profiles` (`String`, `Standard` tier, optional; default
+  `{}`). Format: JSON object `{"<chat_id>": "<profile>"}` with integer chat ids as string
+  keys and profile values restricted to `admin`, `guest`, `casa` or `partner`.
+- **Precedence:** a mapped `group`/`supergroup` chat routes to the mapped profile when the
+  sender's allowlist profile equals it (a group mapped to `"casa"` serves any allowed
+  sender); other allowlisted senders in that chat are ignored. Unmapped groups keep the
+  `casa` fallback. Example: a private forum mapped to `admin` is served only by senders
+  whose `/harpy-bot/allowed-users` value is `admin`.
+- **Validation:** invalid JSON, non-integer chat-id keys or unknown profile values raise
+  and the update is ignored with `200 OK` (fail closed; logs carry only exception type).
+- **Cache:** 60s in the Lambda memory, same TTL as the allowlist; the parameter is only
+  read for `group`/`supergroup` messages.
 
 Update users:
 
@@ -186,11 +215,28 @@ aws ssm put-parameter \
   --region sa-east-1
 ```
 
-Check the current value:
+Route a private forum supergroup to the admin profile (never commit real chat IDs):
+
+```bash
+aws ssm put-parameter \
+  --name /harpy-bot/group-profiles \
+  --type String \
+  --value '{"-1001234567890":"admin"}' \
+  --overwrite \
+  --region sa-east-1
+```
+
+Check the current values:
 
 ```bash
 aws ssm get-parameter \
   --name /harpy-bot/allowed-users \
+  --query 'Parameter.Value' \
+  --output text \
+  --region sa-east-1
+
+aws ssm get-parameter \
+  --name /harpy-bot/group-profiles \
   --query 'Parameter.Value' \
   --output text \
   --region sa-east-1
@@ -201,16 +247,17 @@ aws ssm get-parameter \
 | Resource | Location | Content |
 |---|---|---|
 | `/harpy-bot/allowed-users` | SSM `String` Standard | Allowlist JSON (updated outside Terraform). |
+| `/harpy-bot/group-profiles` | SSM `String` Standard | Optional supergroup routing JSON `{"<chat_id>": "<profile>"}` (updated outside Terraform; default `{}`). |
 | `/harpy-bot/telegram-webhook-secret` | SSM `SecureString` Standard | `setWebhook` `secret_token`; validated in the header. |
 | `TELEGRAM_BOT_TOKEN` | Lambda env var (sensitive) | BotFather token. |
 | `TUYA_CLIENT_ID`, `TUYA_CLIENT_SECRET`, `TUYA_DEVICE_ID` | Lambda env var | Tuya project credentials (`CLIENT_SECRET` sensitive). |
 | `TUYA_BASE_URL` | Lambda env var (via Terraform var) | `https://openapi.tuyaus.com` (Western America). |
 | `PARTNER_CHAT_ID` | Lambda env var (via Terraform var) | Optional Telegram chat_id of the partner private chat routed to profile `partner`; empty disables. |
-| `ALLOWED_USERS_PARAM`, `WEBHOOK_SECRET_PARAM`, `SQS_QUEUE_URL`, `TELEGRAM_API_BASE`, `LOG_LEVEL` | Lambda env var | Set by Terraform. |
+| `ALLOWED_USERS_PARAM`, `GROUP_PROFILES_PARAM`, `WEBHOOK_SECRET_PARAM`, `SQS_QUEUE_URL`, `TELEGRAM_API_BASE`, `LOG_LEVEL` | Lambda env var | Set by Terraform. |
 
 **Lambda IAM (least privilege):**
 
-- `ssm:GetParameter` only on `/harpy-bot/allowed-users` and
+- `ssm:GetParameter` only on `/harpy-bot/allowed-users`, `/harpy-bot/group-profiles` and
   `/harpy-bot/telegram-webhook-secret`;
 - `sqs:SendMessage` only on the `harpy-bot-queue` queue;
 - `logs:CreateLogStream` and `logs:PutLogEvents` only on the Lambda's own log group.
@@ -228,6 +275,7 @@ No `ssm:*`, `ssm:GetParametersByPath`, `sqs:*`, `kms:*` or broad managed policie
   `tuya_base_url` (default `https://openapi.tuyaus.com`), `tuya_client_id`,
   `tuya_client_secret`, `tuya_device_id`, `allowed_users_json`, `partner_chat_id`
   (default `""`; optional partner private chat routed to profile `partner`),
+  `group_profiles_json` (default `"{}"`; optional group/supergroup `chat_id` → profile map),
   `log_retention_days` (default 7, max 7).
 - Outputs in `outputs.tf`: `lambda_function_url` (required), `lambda_function_name`,
   `sqs_queue_url`, `sqs_queue_arn`, `allowed_users_parameter_name`,
@@ -256,6 +304,7 @@ export TF_VAR_tuya_client_secret=...
 export TF_VAR_tuya_device_id=...
 export TF_VAR_allowed_users_json='{"12345678":"admin"}'
 export TF_VAR_partner_chat_id=...   # optional; empty disables partner routing
+export TF_VAR_group_profiles_json='{"-1001234567890":"admin"}'  # optional; default "{}"
 ```
 
 ## Tests (`pytest`)
@@ -267,7 +316,10 @@ export TF_VAR_partner_chat_id=...   # optional; empty disables partner routing
   `FakeUrlOpen`.
 - Coverage: secret validation (403/200), case-insensitive header, HTTP method,
   JSON/base64 body, `message.text` filter, allowlist/profiles (including partner routing
-  and `casa` group precedence), 60s TTL cache, Tuya HMAC-SHA256 signature
+  and `casa` group precedence), supergroup routing map (`/harpy-bot/group-profiles`:
+  mapped profile only for matching senders, `casa` fallback, invalid config fail-closed,
+  60s cache), `message_thread_id` pass-through and validation (forum topics, power-on
+  notice in the same topic), 60s TTL cache, Tuya HMAC-SHA256 signature
   (token/status/commands), token cache/refresh/1010, `switch_1` on/off, Telegram notice
   only when off, versioned SQS payload, SSM/Tuya/Telegram/SQS failures always returning
   200, logs free of text/tokens/secrets, and env var wiring.
@@ -354,6 +406,8 @@ gh secret set TELEGRAM_BOT_TOKEN -R leomachadop/harpy-iac
 - **Branches/PRs:** create branches from `main` (e.g., `feat/...`, `fix/...`) and open a
   PR to `main`; CI validates the PR.
 - **Commits:** Conventional Commits (`feat`, `fix`, `test`, `ci`, `docs`, `chore`).
+- **Never hardcode chat IDs:** supergroup routing lives in the dynamic SSM parameters
+  (`/harpy-bot/allowed-users`, `/harpy-bot/group-profiles`), never in code or tests.
 - **Language:** all repository content (docs, comments, docstrings, log/error messages,
   Terraform descriptions and test data) is written in **English**. The `"casa"` profile
   value is a business identifier from the specification and must remain `"casa"`.

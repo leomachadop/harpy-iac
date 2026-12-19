@@ -20,3 +20,18 @@ resource "aws_ssm_parameter" "telegram_webhook_secret" {
   tier        = "Standard"
   value       = var.telegram_webhook_secret
 }
+
+# Optional supergroup chat routing map: {"<chat_id>": "<profile>"}. Groups not
+# listed here keep the default "casa" profile. The value is updated outside
+# Terraform (aws ssm put-parameter --overwrite), hence ignore_changes = [value].
+resource "aws_ssm_parameter" "group_profiles" {
+  name        = "/${var.project_name}/group-profiles"
+  description = "HarpyBot supergroup chat routing: {\"<chat_id>\": \"<profile>\"} (unmapped groups use casa)"
+  type        = "String"
+  tier        = "Standard"
+  value       = var.group_profiles_json
+
+  lifecycle {
+    ignore_changes = [value]
+  }
+}
