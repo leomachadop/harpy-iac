@@ -11,11 +11,13 @@ import handler
 import users_store
 
 ALLOWED_USERS_PARAM = "/harpy-bot/allowed-users"
+GROUP_PROFILES_PARAM = "/harpy-bot/group-profiles"
 WEBHOOK_SECRET_PARAM = "/harpy-bot/telegram-webhook-secret"
 TEST_WEBHOOK_SECRET = "expected-webhook-secret"
 TEST_BOT_TOKEN = "123456:TEST-BOT-TOKEN"
 TEST_QUEUE_URL = "https://sqs.sa-east-1.amazonaws.com/123456789012/harpy-bot-queue"
 DEFAULT_USERS = {"111": "admin", "222": "guest"}
+DEFAULT_GROUP_PROFILES: dict[str, str] = {}
 
 
 class FakeSsmClient:
@@ -131,6 +133,8 @@ def make_deps(
     *,
     users: dict[str, str] | None = None,
     users_raw: str | None = None,
+    group_profiles: dict[str, str] | None = None,
+    group_profiles_raw: str | None = None,
     partner_chat_id: int | None = None,
     webhook_secret: str | None = TEST_WEBHOOK_SECRET,
     already_on: bool = False,
@@ -147,6 +151,12 @@ def make_deps(
         parameters[ALLOWED_USERS_PARAM] = users_raw
     else:
         parameters[ALLOWED_USERS_PARAM] = json.dumps(DEFAULT_USERS if users is None else users)
+    if group_profiles_raw is not None:
+        parameters[GROUP_PROFILES_PARAM] = group_profiles_raw
+    else:
+        parameters[GROUP_PROFILES_PARAM] = json.dumps(
+            DEFAULT_GROUP_PROFILES if group_profiles is None else group_profiles
+        )
     if webhook_secret is not None:
         parameters[WEBHOOK_SECRET_PARAM] = webhook_secret
 
@@ -161,6 +171,7 @@ def make_deps(
             ssm,
             ALLOWED_USERS_PARAM,
             partner_chat_id=partner_chat_id,
+            group_profiles_parameter_name=GROUP_PROFILES_PARAM,
             clock=clock,
         ),
         webhook_secret_provider=users_store.CachedParameter(

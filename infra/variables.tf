@@ -73,6 +73,18 @@ variable "partner_chat_id" {
   }
 }
 
+variable "group_profiles_json" {
+  description = "Optional JSON map of group/supergroup chat_id to profile: {\"<chat_id>\": \"<profile>\"} (e.g. a private forum mapped to admin). Unmapped groups use casa. After creation it is updated directly in SSM (ignore_changes)."
+  type        = string
+  default     = "{}"
+  sensitive   = true
+
+  validation {
+    condition     = can(keys(jsondecode(var.group_profiles_json)))
+    error_message = "group_profiles_json must be a JSON object in the format {\"<chat_id>\": \"<profile>\"}."
+  }
+}
+
 variable "log_retention_days" {
   description = "CloudWatch retention for Lambda logs. Maximum allowed: 7 days (zero cost)."
   type        = number

@@ -22,6 +22,7 @@ Lambda Function URL (authorization_type = NONE — no API Gateway)
 Lambda harpy-bot-webhook (python3.13, 128 MB, outside VPC)
    ├─ SSM  /harpy-bot/telegram-webhook-secret  (SecureString) → validates origin (403 if invalid)
    ├─ SSM  /harpy-bot/allowed-users            (String, JSON) → allowlist by from.id, 60s cache
+   ├─ SSM  /harpy-bot/group-profiles           (String, JSON) → optional supergroup → profile map, 60s cache
    ├─ PARTNER_CHAT_ID (optional env var)       → partner private chat → profile "partner"
    ├─ Tuya Cloud API (Western America, HMAC-SHA256)
    │    └─ switch_1 == false → turns the PC on + notifies on Telegram (~30s)
@@ -63,12 +64,17 @@ src/webhook/
 2. **Dynamic allowlist by `from.id` and partner routing:** read from
    `/harpy-bot/allowed-users` (JSON) with a 60-second cache. `from.id` not in the JSON
    → silently ignored with `200 OK`, except for the configured partner private chat.
-   - `group` / `supergroup` (for allowlisted users) → profile `casa`.
+   - `group` / `supergroup` mapped in the optional `/harpy-bot/group-profiles`
+     (e.g. a private forum mapped to `admin`) → mapped profile, only for senders whose
+     own allowlist profile matches it; other allowlisted senders are ignored.
+   - other `group` / `supergroup` (for allowlisted users) → profile `casa`.
    - `private` chat matching the optional `PARTNER_CHAT_ID` → profile `partner`.
    - other `private` chats → profile equals the value in the JSON (`admin`, `guest`,
      `partner`, `casa`, etc.).
 3. **Filter:** only updates with `message.text` are processed. Photos, stickers,
-   `callback_query`, `edited_message`, etc. → `200 OK` with no side effects.
+   `callback_query`, `edited_message`, etc. → `200 OK` with no side effects. Forum topic
+   messages (supergroups with topics) are regular messages; `message_thread_id` is
+   passed through in the SQS payload and the power-on notice is sent in the same topic.
 4. **Tuya:** checks `switch_1`; if `false`, turns the device on and sends a Telegram
    message saying the PC is powering on (~30s). If `true`, no notice is sent.
 5. **SQS:** always enqueues the versioned payload (even if Tuya/Telegram fail).
@@ -83,13 +89,17 @@ src/webhook/
   "v": 1,
   "profile": "casa",
   "chat_id": 123,
-  "chat_type": "private",
+  "chat_type": "supergroup",
   "from_id": 456,
   "message_id": 789,
+  "message_thread_id": 42,
   "text": "...",
   "raw_update": {}
 }
 ```
+
+`message_thread_id` is `null` for private chats, regular groups and the forum General
+topic, and a positive integer for forum topic messages.
 
 ## Dynamic allowlist in SSM
 
@@ -119,6 +129,24 @@ Terraform variable `partner_chat_id` (`TF_VAR_partner_chat_id`, local
 `infra/terraform.tfvars`, or the GitHub secret `PARTNER_CHAT_ID`). Leave it empty to
 disable partner routing. It only applies to `private` chats; household `group` /
 `supergroup` chats still resolve to `casa`. Never commit the real Telegram chat ID.
+
+### Supergroup routing map in SSM
+
+Parameter `/harpy-bot/group-profiles` (`String`, `Standard` tier, default `{}`) maps
+specific group/supergroup chat IDs to a profile (`admin`, `guest`, `casa` or `partner`).
+Unmapped groups keep the `casa` fallback. A group mapped to a non-casa profile only
+serves senders whose own allowlist profile matches it (for example, a private forum
+mapped to `admin` is served only by users whose `/harpy-bot/allowed-users` value is
+`admin`). Update it without `terraform apply` (the Lambda picks it up within 60s):
+
+```bash
+aws ssm put-parameter \
+  --name /harpy-bot/group-profiles \
+  --type String \
+  --value '{"-1001234567890":"admin"}' \
+  --overwrite \
+  --region sa-east-1
+```
 
 ## GitHub configuration
 
@@ -198,7 +226,7 @@ aws sqs receive-message \
 python -m venv .venv
 .venv/Scripts/python -m pip install -r requirements-dev.txt   # Windows
 .venv/bin/python -m pip install -r requirements-dev.txt       # Linux/macOS
-.venv/Scripts/python -m pytest                                # 104 tests, no network/AWS
+.venv/Scripts/python -m pytest                                # 146 tests, no network/AWS
 ```
 
 ## CI/CD

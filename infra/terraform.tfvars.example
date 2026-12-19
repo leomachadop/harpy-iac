@@ -20,4 +20,11 @@ allowed_users_json = "{\"<admin-from-id>\": \"admin\", \"<partner-from-id>\": \"
 # Leave empty to disable dedicated partner routing.
 partner_chat_id = ""
 
+# Optional JSON map of group/supergroup chat_id -> profile. Supergroups not
+# mapped here use the "casa" profile. A group mapped to a non-casa profile only
+# routes senders whose own allowlist profile matches it (e.g. a private forum
+# mapped to "admin" only serves users whose allowed_users_json value is "admin").
+# Example: group_profiles_json = "{\"-1001234567890\": \"admin\"}"
+group_profiles_json = "{}"
+
 log_retention_days = 7

@@ -17,7 +17,7 @@ resource "aws_iam_role" "webhook" {
 }
 
 # Least-privilege permissions:
-# - ssm:GetParameter only on the 2 parameters used by the Lambda
+# - ssm:GetParameter only on the 3 parameters used by the Lambda
 # - sqs:SendMessage only on the harpy-bot-queue queue
 # - logs:CreateLogStream/PutLogEvents only on the Lambda's own log group
 data "aws_iam_policy_document" "webhook" {
@@ -28,6 +28,7 @@ data "aws_iam_policy_document" "webhook" {
 
     resources = [
       aws_ssm_parameter.allowed_users.arn,
+      aws_ssm_parameter.group_profiles.arn,
       aws_ssm_parameter.telegram_webhook_secret.arn,
     ]
   }

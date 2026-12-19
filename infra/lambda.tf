@@ -39,6 +39,7 @@ resource "aws_lambda_function" "webhook" {
   environment {
     variables = {
       ALLOWED_USERS_PARAM  = aws_ssm_parameter.allowed_users.name
+      GROUP_PROFILES_PARAM = aws_ssm_parameter.group_profiles.name
       WEBHOOK_SECRET_PARAM = aws_ssm_parameter.telegram_webhook_secret.name
       PARTNER_CHAT_ID      = var.partner_chat_id
       SQS_QUEUE_URL        = aws_sqs_queue.bot_queue.url
