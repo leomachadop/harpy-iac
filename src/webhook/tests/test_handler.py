@@ -441,16 +441,27 @@ def test_invalid_base64_body_returns_200_without_side_effects():
     "update",
     [
         pytest.param(
-            make_update(text=None, message_overrides={"photo": [{"file_id": "abc"}]}),
-            id="photo",
-        ),
-        pytest.param(
             make_update(text=None, message_overrides={"sticker": {"file_id": "st"}}),
             id="sticker",
         ),
         pytest.param(
             make_update(text=None, message_overrides={"document": {"file_id": "doc"}}),
-            id="document",
+            id="document_without_mime",
+        ),
+        pytest.param(
+            make_update(
+                text=None,
+                message_overrides={"document": {"file_id": "doc", "mime_type": "application/pdf"}},
+            ),
+            id="document_not_image",
+        ),
+        pytest.param(
+            make_update(text=None, message_overrides={"photo": []}),
+            id="empty_photo_array",
+        ),
+        pytest.param(
+            make_update(text=None, message_overrides={"photo": [{"width": 100}]}),
+            id="photo without file_id",
         ),
         pytest.param(
             {"update_id": 2, "edited_message": make_update()["message"]},
@@ -488,14 +499,86 @@ def test_updates_without_message_text_are_ignored(update):
     assert harness.urlopen.requests == []
 
 
-def test_photo_with_caption_is_ignored():
+def test_photo_picks_largest_size_and_uses_caption_as_text():
     harness = make_deps()
-    update = make_update(text=None, message_overrides={"photo": [{"file_id": "a"}], "caption": "legenda"})
+    photo = [
+        {"file_id": "small", "file_unique_id": "u1", "width": 90, "height": 90, "file_size": 900},
+        {"file_id": "large", "file_unique_id": "u2", "width": 1280, "height": 960, "file_size": 190000},
+    ]
+    update = make_update(text=None, message_overrides={"photo": photo, "caption": "legenda da foto"})
 
     response = invoke(harness, make_event(update))
 
     assert response["statusCode"] == 200
-    assert harness.sqs.sent == []
+    assert len(harness.sqs.sent) == 1
+    payload = json.loads(harness.sqs.sent[0]["MessageBody"])
+    assert payload["text"] == "legenda da foto"
+    assert payload["attachments"] == [
+        {
+            "kind": "photo",
+            "file_id": "large",
+            "file_unique_id": "u2",
+            "width": 1280,
+            "height": 960,
+            "file_size": 190000,
+        }
+    ]
+
+
+def test_photo_without_caption_is_enqueued_with_empty_text():
+    harness = make_deps()
+    update = make_update(
+        text=None,
+        message_overrides={"photo": [{"file_id": "only", "width": 800, "height": 600}]},
+    )
+
+    response = invoke(harness, make_event(update))
+
+    assert response["statusCode"] == 200
+    payload = json.loads(harness.sqs.sent[0]["MessageBody"])
+    assert payload["text"] == ""
+    assert payload["attachments"] == [
+        {"kind": "photo", "file_id": "only", "width": 800, "height": 600}
+    ]
+
+
+def test_image_document_is_enqueued_with_metadata():
+    harness = make_deps()
+    document = {
+        "file_id": "doc-1",
+        "file_unique_id": "uniq-1",
+        "file_name": "IMG_0001.JPG",
+        "mime_type": "image/jpeg",
+        "file_size": 1234567,
+    }
+    update = make_update(
+        text=None, message_overrides={"document": document, "caption": "sem compressão"}
+    )
+
+    response = invoke(harness, make_event(update))
+
+    assert response["statusCode"] == 200
+    payload = json.loads(harness.sqs.sent[0]["MessageBody"])
+    assert payload["text"] == "sem compressão"
+    assert payload["attachments"] == [
+        {
+            "kind": "document",
+            "file_id": "doc-1",
+            "mime_type": "image/jpeg",
+            "file_unique_id": "uniq-1",
+            "file_name": "IMG_0001.JPG",
+            "file_size": 1234567,
+        }
+    ]
+
+
+def test_plain_text_payload_has_no_attachments_key():
+    harness = make_deps()
+
+    invoke(harness, make_event(make_update(text="só texto")))
+
+    payload = json.loads(harness.sqs.sent[0]["MessageBody"])
+    assert "attachments" not in payload
 
 
 @pytest.mark.parametrize(
