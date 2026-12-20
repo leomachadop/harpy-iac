@@ -2,7 +2,8 @@
 
 Flow: Telegram -> Function URL -> Lambda.
 1. Validates the X-Telegram-Bot-Api-Secret-Token header against the secret in SSM.
-2. Processes only updates with message.text from users in the SSM allowlist.
+2. Processes updates with message.text, a caption or image attachments (photos and
+   image documents) from users in the SSM allowlist.
 3. Powers on the PC via the Tuya Cloud API if switch_1 is off (and notifies on Telegram).
 4. Enqueues the versioned payload in SQS.
 
@@ -34,6 +35,8 @@ DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
 PAYLOAD_VERSION = 1
 TELEGRAM_TIMEOUT_SECONDS = 5
 POWER_ON_MESSAGE = "Turning the PC on, please wait about 30 seconds."
+MAX_ATTACHMENTS = 10
+IMAGE_MIME_PREFIX = "image/"
 
 
 class TelegramError(Exception):
@@ -147,8 +150,9 @@ def _handle(event: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(message, dict):
         return _json_response(200, {"ok": True})
 
-    text = message.get("text")
-    if not isinstance(text, str):
+    text = _extract_text(message)
+    attachments = _extract_attachments(message)
+    if not text.strip() and not attachments:
         logger.info("ignored_non_text_update")
         return _json_response(200, {"ok": True})
 
@@ -195,6 +199,8 @@ def _handle(event: dict[str, Any]) -> dict[str, Any]:
         "text": text,
         "raw_update": update,
     }
+    if attachments:
+        payload["attachments"] = attachments
     try:
         deps.sqs_client.send_message(
             QueueUrl=deps.queue_url,
@@ -312,6 +318,81 @@ def _extract_from_id(message: dict[str, Any]) -> int | None:
         return None
     user_id = sender.get("id")
     return user_id if _is_int(user_id) else None
+
+
+def _extract_text(message: dict[str, Any]) -> str:
+    """Return ``message.text`` or the ``message.caption`` used by photos/documents."""
+    raw_text = message.get("text")
+    if isinstance(raw_text, str):
+        return raw_text
+    raw_caption = message.get("caption")
+    return raw_caption if isinstance(raw_caption, str) else ""
+
+
+def _extract_attachments(message: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return metadata for photos and image documents in the message."""
+    attachments: list[dict[str, Any]] = []
+
+    photos = message.get("photo")
+    if isinstance(photos, list) and photos:
+        best = _largest_photo(photos)
+        if best is not None:
+            attachment: dict[str, Any] = {"kind": "photo", "file_id": best["file_id"]}
+            unique_id = best.get("file_unique_id")
+            if isinstance(unique_id, str) and unique_id:
+                attachment["file_unique_id"] = unique_id
+            for key in ("width", "height", "file_size"):
+                value = best.get(key)
+                if _is_int(value):
+                    attachment[key] = value
+            attachments.append(attachment)
+
+    document = message.get("document")
+    if isinstance(document, dict):
+        file_id = document.get("file_id")
+        mime_type = document.get("mime_type")
+        if (
+            isinstance(file_id, str)
+            and file_id
+            and isinstance(mime_type, str)
+            and mime_type.lower().startswith(IMAGE_MIME_PREFIX)
+        ):
+            attachment = {
+                "kind": "document",
+                "file_id": file_id,
+                "mime_type": mime_type,
+            }
+            for key in ("file_unique_id", "file_name"):
+                value = document.get(key)
+                if isinstance(value, str) and value:
+                    attachment[key] = value
+            size = document.get("file_size")
+            if _is_int(size):
+                attachment["file_size"] = size
+            attachments.append(attachment)
+
+    return attachments[:MAX_ATTACHMENTS]
+
+
+def _non_negative_int(value: Any) -> int:
+    return value if _is_int(value) and value > 0 else 0
+
+
+def _largest_photo(photos: list[Any]) -> dict[str, Any] | None:
+    """Pick the highest-resolution PhotoSize of a ``message.photo`` array."""
+    candidates = [
+        item
+        for item in photos
+        if isinstance(item, dict) and isinstance(item.get("file_id"), str) and item["file_id"]
+    ]
+    if not candidates:
+        return None
+
+    def _area(item: dict[str, Any]) -> tuple[int, int]:
+        area = _non_negative_int(item.get("width")) * _non_negative_int(item.get("height"))
+        return area, _non_negative_int(item.get("file_size"))
+
+    return max(candidates, key=_area)
 
 
 def _extract_message_thread_id(message: dict[str, Any]) -> tuple[bool, int | None]:
