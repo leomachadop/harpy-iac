@@ -25,11 +25,14 @@ Lambda harpy-bot-webhook (python3.13, 128 MB, outside VPC)
    ├─ SSM  /harpy-bot/group-profiles           (String, JSON) → optional supergroup → profile map, 60s cache
    ├─ PARTNER_CHAT_ID (optional env var)       → partner private chat → profile "partner"
    ├─ Tuya Cloud API (Western America, HMAC-SHA256)
-   │    └─ switch_1 == false → turns the PC on + notifies on Telegram (~30s)
-   └─ SQS  harpy-bot-queue (Standard) — versioned payload v=1
+   │    ├─ switch_1 == false → turns the PC on + notifies on Telegram (~30s)
+   │    └─ /stop reads switch_1 only (never turns the PC on)
+   ├─ Telegram Bot API (sendMessage) — power-on notice when the PC was off; /stop ack
+   ├─ SQS  harpy-bot-queue (Standard) — versioned payload v=1
+   └─ SQS  harpy-bot-control-queue (Standard) — out-of-band /stop control payload v=1
                                         │
                                         ▼
-                      Local agent (Windows) — SQS consumer
+                      Local agent (Windows) — SQS consumer + control listener
 ```
 
 ## Repository structure
@@ -42,7 +45,7 @@ requirements-dev.txt              # test-only dependencies (pytest, boto3)
 infra/
   main.tf                         # terraform + AWS provider + default_tags
   variables.tf                    # input variables (with validations)
-  sqs.tf                          # harpy-bot-queue
+  sqs.tf                          # harpy-bot-queue + harpy-bot-control-queue
   ssm.tf                          # SSM parameters (allowlist + webhook secret)
   iam.tf                          # Lambda role and least-privilege policy
   lambda.tf                       # Lambda, log group (7 days), Function URL and permissions
@@ -78,7 +81,12 @@ src/webhook/
 4. **Tuya:** checks `switch_1`; if `false`, turns the device on and sends a Telegram
    message saying the PC is powering on (~30s). If `true`, no notice is sent.
 5. **SQS:** always enqueues the versioned payload (even if Tuya/Telegram fail).
-6. **Errors and privacy:** every exception is caught and logged with only its type +
+6. **Stop commands:** `/stop` and `/cancel` (current chat/topic) and `/stop all` (admin
+   profile only) skip the Tuya power-on, read `switch_1` without turning it on (PC off →
+   “Nothing is running right now.” without enqueueing), send a versioned control payload to
+   `harpy-bot-control-queue` and acknowledge in the topic. Without
+   `SQS_CONTROL_QUEUE_URL` they fall back to the legacy enqueue.
+7. **Errors and privacy:** every exception is caught and logged with only its type +
    status code (never message text, tokens or secrets). The Lambda always replies
    `200 OK` to Telegram, except for an invalid secret (`403`).
 

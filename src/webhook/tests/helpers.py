@@ -16,6 +16,9 @@ WEBHOOK_SECRET_PARAM = "/harpy-bot/telegram-webhook-secret"
 TEST_WEBHOOK_SECRET = "expected-webhook-secret"
 TEST_BOT_TOKEN = "123456:TEST-BOT-TOKEN"
 TEST_QUEUE_URL = "https://sqs.sa-east-1.amazonaws.com/123456789012/harpy-bot-queue"
+TEST_CONTROL_QUEUE_URL = (
+    "https://sqs.sa-east-1.amazonaws.com/123456789012/harpy-bot-control-queue"
+)
 DEFAULT_USERS = {"111": "admin", "222": "guest"}
 DEFAULT_GROUP_PROFILES: dict[str, str] = {}
 
@@ -50,16 +53,31 @@ class FakeSqsClient:
 
 
 class FakeTuya:
-    def __init__(self, already_on: bool = False, error: BaseException | None = None) -> None:
+    def __init__(
+        self,
+        already_on: bool = False,
+        error: BaseException | None = None,
+        switch_state: bool = True,
+        switch_error: BaseException | None = None,
+    ) -> None:
         self.already_on = already_on
         self.error = error
+        self.switch_state = switch_state
+        self.switch_error = switch_error
         self.ensure_calls = 0
+        self.switch_calls = 0
 
     def ensure_switch_on(self) -> bool:
         self.ensure_calls += 1
         if self.error is not None:
             raise self.error
         return self.already_on
+
+    def get_switch_state(self) -> bool:
+        self.switch_calls += 1
+        if self.switch_error is not None:
+            raise self.switch_error
+        return self.switch_state
 
 
 class FakeAwsClientError(Exception):
@@ -139,11 +157,14 @@ def make_deps(
     webhook_secret: str | None = TEST_WEBHOOK_SECRET,
     already_on: bool = False,
     tuya_error: BaseException | None = None,
+    switch_state: bool = True,
+    switch_error: BaseException | None = None,
     sqs_error: BaseException | None = None,
     ssm_failures: dict[str, BaseException] | None = None,
     urlopen: FakeUrlOpen | None = None,
     clock: FakeClock | None = None,
     bot_token: str = TEST_BOT_TOKEN,
+    control_queue_url: str | None = TEST_CONTROL_QUEUE_URL,
 ) -> Harness:
     clock = clock or FakeClock()
     parameters: dict[str, str] = {}
@@ -163,7 +184,12 @@ def make_deps(
     ssm = FakeSsmClient(parameters, failures=ssm_failures)
     sqs = FakeSqsClient()
     sqs.error = sqs_error
-    tuya = FakeTuya(already_on=already_on, error=tuya_error)
+    tuya = FakeTuya(
+        already_on=already_on,
+        error=tuya_error,
+        switch_state=switch_state,
+        switch_error=switch_error,
+    )
     urlopen = urlopen if urlopen is not None else FakeUrlOpen([FakeResponse(200, b'{"ok": true}')])
 
     deps = handler.Dependencies(
@@ -185,6 +211,7 @@ def make_deps(
         sqs_client=sqs,
         queue_url=TEST_QUEUE_URL,
         bot_token=bot_token,
+        control_queue_url=control_queue_url,
         telegram_api_base="https://api.telegram.org",
         urlopen=urlopen,
     )

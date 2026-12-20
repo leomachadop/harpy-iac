@@ -18,6 +18,16 @@ output "sqs_queue_arn" {
   value       = aws_sqs_queue.bot_queue.arn
 }
 
+output "sqs_control_queue_url" {
+  description = "Out-of-band SQS control queue URL consumed by the local agent for immediate commands (/stop)."
+  value       = aws_sqs_queue.control_queue.url
+}
+
+output "sqs_control_queue_arn" {
+  description = "Out-of-band SQS control queue ARN."
+  value       = aws_sqs_queue.control_queue.arn
+}
+
 output "allowed_users_parameter_name" {
   description = "SSM parameter name for the dynamic allowlist."
   value       = aws_ssm_parameter.allowed_users.name

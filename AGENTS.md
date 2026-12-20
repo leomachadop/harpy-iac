@@ -22,11 +22,12 @@ Lambda harpy-bot-webhook (python3.13, 128 MB, outside VPC)
    ├─ PARTNER_CHAT_ID (optional env var) → partner private chat routed to profile "partner"
    ├─ Tuya Cloud API (Western America, HMAC-SHA256)
    │    └─ switch_1 == false → turns the PC on + notifies on Telegram (~30s)
-   ├─ Telegram Bot API (sendMessage) — only when the PC was off
-   └─ SQS harpy-bot-queue (Standard) — versioned payload v=1
+   ├─ Telegram Bot API (sendMessage) — power-on notice when the PC was off; /stop ack
+   ├─ SQS harpy-bot-queue (Standard) — versioned payload v=1
+   └─ SQS harpy-bot-control-queue (Standard) — out-of-band /stop control payload v=1
                                         │
                                         ▼
-                      Local agent (Windows) — SQS consumer
+                      Local agent (Windows) — SQS consumer + control listener
 ```
 
 ### Repository structure
@@ -39,11 +40,11 @@ requirements-dev.txt              # test-only dependencies (pytest, boto3)
 infra/
   main.tf                         # terraform + AWS provider + default_tags
   variables.tf                    # input variables (with validations)
-  sqs.tf                          # harpy-bot-queue
+  sqs.tf                          # harpy-bot-queue + harpy-bot-control-queue
   ssm.tf                          # SSM parameters (allowlist + webhook secret)
   iam.tf                          # Lambda role and least-privilege policy
   lambda.tf                       # Lambda, log group (7 days), Function URL and permissions
-  outputs.tf                      # Function URL, queue URL, parameter names, etc.
+  outputs.tf                      # Function URL, queue URLs, parameter names, etc.
   .terraform.lock.hcl             # provider lock file (versioned)
   terraform.tfvars.example        # local variables example with placeholders
 src/webhook/
@@ -63,7 +64,8 @@ These constraints **must not be broken** without an explicit cost review:
 - **Never use AWS Secrets Manager** — configuration/secrets live in the SSM Parameter
   Store **Standard** tier (`String` / `SecureString`).
 - **No VPC and no NAT Gateway** — the Lambda runs outside a VPC.
-- **SQS Standard** `harpy-bot-queue` (no FIFO; 20s long polling on the consumer).
+- **SQS Standard** `harpy-bot-queue` (no FIFO; 20s long polling on the consumer) and
+  `harpy-bot-control-queue` (out-of-band `/stop`, 60s retention, 30s visibility).
 - **CloudWatch Log Group with at most 7 days retention** (`log_retention_days` is validated
   to `1..7`).
 - **Lambda Python 3.13** using only the standard library (`urllib`, `hmac`, `hashlib`,
@@ -133,7 +135,24 @@ Files:
      saying the PC is powering on (~30s). If `switch_1 == true`: **no** notice.
 6. **Enqueueing** — always send the versioned payload below to SQS (even if Tuya or the
    Telegram notice fails).
-7. **Error behaviour** — every exception (SSM, Tuya, Telegram, SQS, env vars) is caught and
+7. **Stop commands (`/stop`, `/cancel`, `/stop all`)** — handled in the Lambda before the
+   normal enqueue when `SQS_CONTROL_QUEUE_URL` is configured:
+   - `/stop` and `/cancel` (optional `@bot` mention, case-insensitive) target the current
+     chat/topic (`scope: "topic"`); `/stop all` / `/cancel all` targets every active turn
+     (`scope: "all"`) and is accepted only for the `admin` profile (other profiles get a
+     rejection reply and no enqueue).
+   - Only `message.text` is parsed (captions/photos stay normal messages); unknown arguments
+     get a usage reply. The allowlist/profile rules above still apply first.
+   - The PC power-on path (`_ensure_pc_awake`) is skipped; Tuya is read with
+     `get_switch_state()`. If `switch_1` is off, the Lambda replies “Nothing is running right
+     now.” and does not enqueue. A Tuya read failure is logged (type + status) and the stop
+     is still enqueued.
+   - The stop control payload is sent to `harpy-bot-control-queue` and the Lambda sends a
+     best-effort acknowledgement in the same chat/topic (“Stop requested - I will interrupt
+     the running task.” or the `all` variant). SQS send failure returns a failure reply; the
+     response to Telegram is still `200 OK`. When `SQS_CONTROL_QUEUE_URL` is empty, stop
+     commands fall back to the legacy normal enqueue.
+8. **Error behaviour** — every exception (SSM, Tuya, Telegram, SQS, env vars) is caught and
    logged with type + status code; the Lambda **always returns `200 OK`** to Telegram,
    except for an invalid/missing secret (`403 Forbidden`). Non-POST requests (e.g., health
    checks) return `200 OK` with no side effects.
@@ -165,6 +184,28 @@ Files:
 | `message_thread_id` | Optional `message.message_thread_id` (positive integer) for forum topic messages; `null` for private chats, regular groups and the forum General topic. |
 | `text` | `message.text` (the only message type processed). |
 | `raw_update` | Complete Telegram update object. |
+
+### Control queue payload (`v = 1`, `harpy-bot-control-queue`)
+
+```json
+{
+  "v": 1,
+  "command": "stop",
+  "scope": "topic",
+  "profile": "admin",
+  "chat_id": -100123,
+  "chat_type": "supergroup",
+  "from_id": 456,
+  "message_id": 790,
+  "message_thread_id": 42,
+  "requested_at": 1760000000
+}
+```
+
+`scope` is `"topic"` (match `chat_id` + `message_thread_id`) or `"all"` (admin-only global
+stop). The local agent's control listener validates every field, ignores stale commands
+(`requested_at` older than `CONTROL_STOP_MAX_AGE_SECONDS`), replies when nothing is running
+or a stop is already in progress, and confirms a stopped turn in the topic.
 
 ## Dynamic allowlist in SSM
 
@@ -253,13 +294,14 @@ aws ssm get-parameter \
 | `TUYA_CLIENT_ID`, `TUYA_CLIENT_SECRET`, `TUYA_DEVICE_ID` | Lambda env var | Tuya project credentials (`CLIENT_SECRET` sensitive). |
 | `TUYA_BASE_URL` | Lambda env var (via Terraform var) | `https://openapi.tuyaus.com` (Western America). |
 | `PARTNER_CHAT_ID` | Lambda env var (via Terraform var) | Optional Telegram chat_id of the partner private chat routed to profile `partner`; empty disables. |
+| `SQS_CONTROL_QUEUE_URL` | Lambda env var (output `sqs_control_queue_url` in the worker `.env`) | Out-of-band control queue URL; empty disables stop-command routing. |
 | `ALLOWED_USERS_PARAM`, `GROUP_PROFILES_PARAM`, `WEBHOOK_SECRET_PARAM`, `SQS_QUEUE_URL`, `TELEGRAM_API_BASE`, `LOG_LEVEL` | Lambda env var | Set by Terraform. |
 
 **Lambda IAM (least privilege):**
 
 - `ssm:GetParameter` only on `/harpy-bot/allowed-users`, `/harpy-bot/group-profiles` and
   `/harpy-bot/telegram-webhook-secret`;
-- `sqs:SendMessage` only on the `harpy-bot-queue` queue;
+- `sqs:SendMessage` only on the `harpy-bot-queue` and `harpy-bot-control-queue` queues;
 - `logs:CreateLogStream` and `logs:PutLogEvents` only on the Lambda's own log group.
 
 No `ssm:*`, `ssm:GetParametersByPath`, `sqs:*`, `kms:*` or broad managed policies.
@@ -278,8 +320,8 @@ No `ssm:*`, `ssm:GetParametersByPath`, `sqs:*`, `kms:*` or broad managed policie
   `group_profiles_json` (default `"{}"`; optional group/supergroup `chat_id` → profile map),
   `log_retention_days` (default 7, max 7).
 - Outputs in `outputs.tf`: `lambda_function_url` (required), `lambda_function_name`,
-  `sqs_queue_url`, `sqs_queue_arn`, `allowed_users_parameter_name`,
-  `webhook_secret_parameter_name`, `aws_region`.
+  `sqs_queue_url`, `sqs_queue_arn`, `sqs_control_queue_url`, `sqs_control_queue_arn`,
+  `allowed_users_parameter_name`, `webhook_secret_parameter_name`, `aws_region`.
 
 Commands:
 
@@ -322,7 +364,11 @@ export TF_VAR_group_profiles_json='{"-1001234567890":"admin"}'  # optional; defa
   notice in the same topic), 60s TTL cache, Tuya HMAC-SHA256 signature
   (token/status/commands), token cache/refresh/1010, `switch_1` on/off, Telegram notice
   only when off, versioned SQS payload, SSM/Tuya/Telegram/SQS failures always returning
-  200, logs free of text/tokens/secrets, and env var wiring.
+  200, logs free of text/tokens/secrets, and env var wiring. Stop commands cover `/stop`,
+  `/cancel`, `@bot` mentions, `/stop all` admin restriction, topic payloads/acks,
+  read-only Tuya PC-off replies, Tuya read failures, invalid arguments, control queue
+  send/ack failures, caption/regular-text filtering, legacy fallback without
+  `SQS_CONTROL_QUEUE_URL`, and `SQS_CONTROL_QUEUE_URL` env wiring.
 
 ```bash
 python -m venv .venv
