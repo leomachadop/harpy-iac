@@ -18,8 +18,10 @@ import hmac
 import json
 import logging
 import os
+import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from typing import Any, Callable
 
 import boto3
@@ -33,10 +35,26 @@ logger.setLevel(os.environ.get("LOG_LEVEL") or "INFO")
 SECRET_HEADER = "x-telegram-bot-api-secret-token"
 DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
 PAYLOAD_VERSION = 1
+CONTROL_PAYLOAD_VERSION = 1
 TELEGRAM_TIMEOUT_SECONDS = 5
 POWER_ON_MESSAGE = "Turning the PC on, please wait about 30 seconds."
+STOP_REQUESTED_MESSAGE = "Stop requested - I will interrupt the running task."
+STOP_ALL_REQUESTED_MESSAGE = "Stop requested for all running tasks."
+NOTHING_RUNNING_MESSAGE = "Nothing is running right now."
+STOP_ALL_REJECTED_MESSAGE = "Only the admin profile can stop all running tasks."
+STOP_USAGE_MESSAGE = "Usage: /stop [all] (or /cancel [all])"
+STOP_FAILED_MESSAGE = "Could not request stop right now. Please try again."
+STOP_COMMAND_NAMES = frozenset({"/stop", "/cancel"})
 MAX_ATTACHMENTS = 10
 IMAGE_MIME_PREFIX = "image/"
+
+
+@dataclass(frozen=True)
+class StopCommand:
+    """Parsed ``/stop`` (or ``/cancel``) command."""
+
+    scope: str
+    error: str | None = None
 
 
 class TelegramError(Exception):
@@ -59,6 +77,7 @@ class Dependencies:
         sqs_client: Any,
         queue_url: str,
         bot_token: str,
+        control_queue_url: str | None = None,
         telegram_api_base: str = DEFAULT_TELEGRAM_API_BASE,
         urlopen: Callable[..., Any] = urllib.request.urlopen,
     ) -> None:
@@ -67,6 +86,7 @@ class Dependencies:
         self.tuya = tuya
         self.sqs_client = sqs_client
         self.queue_url = queue_url
+        self.control_queue_url = control_queue_url
         self.bot_token = bot_token
         self.telegram_api_base = telegram_api_base
         self.urlopen = urlopen
@@ -99,6 +119,7 @@ def _build_dependencies() -> Dependencies:
         sqs_client=boto3.client("sqs"),
         queue_url=os.environ["SQS_QUEUE_URL"],
         bot_token=os.environ["TELEGRAM_BOT_TOKEN"],
+        control_queue_url=_optional_value(os.environ.get("SQS_CONTROL_QUEUE_URL")),
         telegram_api_base=os.environ.get("TELEGRAM_API_BASE") or DEFAULT_TELEGRAM_API_BASE,
     )
 
@@ -185,6 +206,20 @@ def _handle(event: dict[str, Any]) -> dict[str, Any]:
         logger.info("ignored_unauthorized_user")
         return _json_response(200, {"ok": True})
 
+    stop_command = _parse_stop_command(message.get("text"))
+    if stop_command is not None and deps.control_queue_url:
+        _handle_stop_command(
+            deps,
+            stop_command,
+            profile=profile,
+            chat_id=chat_id,
+            chat_type=chat_type,
+            from_id=from_id,
+            message_id=message_id,
+            message_thread_id=message_thread_id,
+        )
+        return _json_response(200, {"ok": True})
+
     # The power-on notice is best-effort: Tuya/Telegram failures do not block enqueueing.
     _ensure_pc_awake(deps, chat_id, message_thread_id)
 
@@ -230,6 +265,110 @@ def _ensure_pc_awake(
     try:
         _send_telegram_message(deps, chat_id, POWER_ON_MESSAGE, message_thread_id)
         logger.info("telegram_power_on_notice_sent")
+    except Exception as exc:  # noqa: BLE001
+        _log_failure("telegram_send_message", exc)
+
+
+def _parse_stop_command(raw_text: Any) -> StopCommand | None:
+    """Parse ``/stop`` / ``/cancel`` commands; return None for regular messages."""
+    if not isinstance(raw_text, str):
+        return None
+    stripped = raw_text.lstrip()
+    if not stripped.startswith("/"):
+        return None
+    parts = stripped.split()
+    if not parts:
+        return None
+    token = parts[0]
+    command, at_sign, mention = token.partition("@")
+    if command.lower() not in STOP_COMMAND_NAMES:
+        return None
+    if at_sign and not mention:
+        return StopCommand(scope="topic", error="invalid_mention")
+    args = parts[1:]
+    if not args:
+        return StopCommand(scope="topic")
+    if len(args) == 1 and args[0].lower() == "all":
+        return StopCommand(scope="all")
+    return StopCommand(scope="topic", error="invalid_arguments")
+
+
+def _handle_stop_command(
+    deps: Dependencies,
+    command: StopCommand,
+    *,
+    profile: str,
+    chat_id: int,
+    chat_type: str,
+    from_id: int,
+    message_id: int,
+    message_thread_id: int | None,
+) -> None:
+    """Route a stop command to the control queue and acknowledge it in the topic."""
+    if command.error is not None:
+        _try_send_stop_reply(deps, chat_id, STOP_USAGE_MESSAGE, message_thread_id)
+        logger.info("stop_command outcome=rejected reason=%s", command.error)
+        return
+    if command.scope == "all" and profile != "admin":
+        _try_send_stop_reply(deps, chat_id, STOP_ALL_REJECTED_MESSAGE, message_thread_id)
+        logger.info("stop_command outcome=rejected reason=not_admin profile=%s", profile)
+        return
+
+    switch_on = _read_switch_state(deps)
+    if switch_on is False:
+        _try_send_stop_reply(deps, chat_id, NOTHING_RUNNING_MESSAGE, message_thread_id)
+        logger.info("stop_command outcome=nothing_running reason=pc_off profile=%s", profile)
+        return
+
+    payload = {
+        "v": CONTROL_PAYLOAD_VERSION,
+        "command": "stop",
+        "scope": command.scope,
+        "profile": profile,
+        "chat_id": chat_id,
+        "chat_type": chat_type,
+        "from_id": from_id,
+        "message_id": message_id,
+        "message_thread_id": message_thread_id,
+        "requested_at": int(time.time()),
+    }
+    try:
+        deps.sqs_client.send_message(
+            QueueUrl=deps.control_queue_url,
+            MessageBody=json.dumps(payload, ensure_ascii=False),
+        )
+        logger.info(
+            "stop_command outcome=enqueued scope=%s profile=%s", command.scope, profile
+        )
+    except Exception as exc:  # noqa: BLE001
+        _log_failure("sqs_send_control", exc)
+        _try_send_stop_reply(deps, chat_id, STOP_FAILED_MESSAGE, message_thread_id)
+        return
+
+    ack_text = (
+        STOP_ALL_REQUESTED_MESSAGE if command.scope == "all" else STOP_REQUESTED_MESSAGE
+    )
+    _try_send_stop_reply(deps, chat_id, ack_text, message_thread_id)
+
+
+def _read_switch_state(deps: Dependencies) -> bool | None:
+    """Read-only Tuya switch check; None when the state cannot be determined."""
+    try:
+        return bool(deps.tuya.get_switch_state())
+    except Exception as exc:  # noqa: BLE001
+        _log_failure("tuya", exc)
+        return None
+
+
+def _try_send_stop_reply(
+    deps: Dependencies,
+    chat_id: int,
+    text: str,
+    message_thread_id: int | None,
+) -> None:
+    try:
+        _send_telegram_message(deps, chat_id, text, message_thread_id)
+        logger.info("stop_command_reply_sent")
     except Exception as exc:  # noqa: BLE001
         _log_failure("telegram_send_message", exc)
 
@@ -420,6 +559,13 @@ def _parse_optional_chat_id(raw: str | None) -> int | None:
     except ValueError:
         logger.warning("invalid_partner_chat_id_config")
         return None
+
+
+def _optional_value(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    value = raw.strip()
+    return value or None
 
 
 def _exception_status_code(exc: BaseException) -> int | None:

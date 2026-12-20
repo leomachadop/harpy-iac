@@ -18,7 +18,7 @@ resource "aws_iam_role" "webhook" {
 
 # Least-privilege permissions:
 # - ssm:GetParameter only on the 3 parameters used by the Lambda
-# - sqs:SendMessage only on the harpy-bot-queue queue
+# - sqs:SendMessage only on the harpy-bot-queue and harpy-bot-control-queue queues
 # - logs:CreateLogStream/PutLogEvents only on the Lambda's own log group
 data "aws_iam_policy_document" "webhook" {
   statement {
@@ -38,6 +38,13 @@ data "aws_iam_policy_document" "webhook" {
     effect    = "Allow"
     actions   = ["sqs:SendMessage"]
     resources = [aws_sqs_queue.bot_queue.arn]
+  }
+
+  statement {
+    sid       = "SendToControlQueue"
+    effect    = "Allow"
+    actions   = ["sqs:SendMessage"]
+    resources = [aws_sqs_queue.control_queue.arn]
   }
 
   statement {

@@ -38,18 +38,19 @@ resource "aws_lambda_function" "webhook" {
 
   environment {
     variables = {
-      ALLOWED_USERS_PARAM  = aws_ssm_parameter.allowed_users.name
-      GROUP_PROFILES_PARAM = aws_ssm_parameter.group_profiles.name
-      WEBHOOK_SECRET_PARAM = aws_ssm_parameter.telegram_webhook_secret.name
-      PARTNER_CHAT_ID      = var.partner_chat_id
-      SQS_QUEUE_URL        = aws_sqs_queue.bot_queue.url
-      TELEGRAM_BOT_TOKEN   = var.telegram_bot_token
-      TELEGRAM_API_BASE    = "https://api.telegram.org"
-      TUYA_BASE_URL        = var.tuya_base_url
-      TUYA_CLIENT_ID       = var.tuya_client_id
-      TUYA_CLIENT_SECRET   = var.tuya_client_secret
-      TUYA_DEVICE_ID       = var.tuya_device_id
-      LOG_LEVEL            = "INFO"
+      ALLOWED_USERS_PARAM   = aws_ssm_parameter.allowed_users.name
+      GROUP_PROFILES_PARAM  = aws_ssm_parameter.group_profiles.name
+      WEBHOOK_SECRET_PARAM  = aws_ssm_parameter.telegram_webhook_secret.name
+      PARTNER_CHAT_ID       = var.partner_chat_id
+      SQS_QUEUE_URL         = aws_sqs_queue.bot_queue.url
+      SQS_CONTROL_QUEUE_URL = aws_sqs_queue.control_queue.url
+      TELEGRAM_BOT_TOKEN    = var.telegram_bot_token
+      TELEGRAM_API_BASE     = "https://api.telegram.org"
+      TUYA_BASE_URL         = var.tuya_base_url
+      TUYA_CLIENT_ID        = var.tuya_client_id
+      TUYA_CLIENT_SECRET    = var.tuya_client_secret
+      TUYA_DEVICE_ID        = var.tuya_device_id
+      LOG_LEVEL             = "INFO"
     }
   }
 
