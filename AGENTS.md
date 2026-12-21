@@ -359,6 +359,11 @@ export TF_VAR_partner_chat_id=...   # optional; empty disables partner routing
 export TF_VAR_group_profiles_json='{"-1001234567890":"admin"}'  # optional; default "{}"
 ```
 
+### Local AWS provisioning
+
+For local AWS provisioning (production deploy from this machine with local Terraform state),
+read and execute `.claude/skills/provision-aws/SKILL.md` directly when asked.
+
 ## Tests (`pytest`)
 
 - Tests in `src/webhook/tests/` (`test_handler.py`, `test_users_store.py`,
