@@ -118,7 +118,8 @@ Files:
    that is not a positive integer when present) are also ignored with `200 OK`. Forum
    topics are regular `message` updates in a `supergroup`; `message.message_thread_id`
    is passed through in the SQS payload and the power-on notice is sent in the same
-   topic.
+   topic. Replies are supported through the optional `reply_to` payload field (see
+   below), including replies with photo/document captions.
 4. **Log privacy** — never log message text, `chat_id`, user IDs, tokens or secrets. On
    errors, log only `action`, exception type and `status_code` (HTTP or Tuya business
    code). Do not log `str(exc)` or tracebacks.
@@ -169,7 +170,14 @@ Files:
   "message_id": 789,
   "message_thread_id": 42,
   "text": "...",
-  "raw_update": {}
+  "raw_update": {},
+  "reply_to": {
+    "message_id": 321,
+    "from_is_bot": true,
+    "source": "quote | text | caption | media",
+    "text": "...",
+    "media": "[documento: harpy-admin-20261221-120000.md]"
+  }
 }
 ```
 
@@ -182,8 +190,10 @@ Files:
 | `from_id` | `message.from.id` (sender validated against the allowlist). |
 | `message_id` | `message.message_id`. |
 | `message_thread_id` | Optional `message.message_thread_id` (positive integer) for forum topic messages; `null` for private chats, regular groups and the forum General topic. |
-| `text` | `message.text` (the only message type processed). |
+| `text` | `message.text` (or `message.caption` for photos/image documents). |
 | `raw_update` | Complete Telegram update object. |
+| `attachments` | Optional list of inbound photo/image-document metadata. |
+| `reply_to` | Optional one-level reply context (omitted when absent/ignored). `message_id`, `from_is_bot` (from `from.is_bot`, `false` when `from` is absent), `source` (`quote`, `text`, `caption`, or `media` for media without text), `text` (selected `message.quote.text` first, then replied `text`/`caption`, capped at 800 chars with `…`), and optional `media` indicator (`[foto]`, `[documento: name.md]`, `[áudio: name]`, `[voz]`, …). Never follows nested `reply_to_message`; ignores `external_reply`, `forum_topic_created` and contentless service/anchor messages. |
 
 ### Control queue payload (`v = 1`, `harpy-bot-control-queue`)
 
@@ -368,7 +378,11 @@ export TF_VAR_group_profiles_json='{"-1001234567890":"admin"}'  # optional; defa
   `/cancel`, `@bot` mentions, `/stop all` admin restriction, topic payloads/acks,
   read-only Tuya PC-off replies, Tuya read failures, invalid arguments, control queue
   send/ack failures, caption/regular-text filtering, legacy fallback without
-  `SQS_CONTROL_QUEUE_URL`, and `SQS_CONTROL_QUEUE_URL` env wiring.
+  `SQS_CONTROL_QUEUE_URL`, and `SQS_CONTROL_QUEUE_URL` env wiring. Reply context
+  covers topic anchors/service messages (ignored), user/bot text replies, `quote.text`
+  precedence, photo/document/audio/voice indicators (including bot `.md` documents),
+  media-only replies (`source: media`), missing `from`, 800-char truncation,
+  non-recursion and `external_reply` safety.
 
 ```bash
 python -m venv .venv
