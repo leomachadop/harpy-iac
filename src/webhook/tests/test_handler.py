@@ -1252,3 +1252,377 @@ def test_build_dependencies_wires_control_queue_url(monkeypatch):
 
     assert deps.queue_url == TEST_QUEUE_URL
     assert deps.control_queue_url == TEST_CONTROL_QUEUE_URL
+
+
+# --- Reply context (reply_to) ---
+
+
+def _payload_for_reply(harness, reply_to_message, *, extra_message=None, chat_type="private"):
+    overrides = {"reply_to_message": reply_to_message}
+    if extra_message:
+        overrides.update(extra_message)
+    update = make_update(
+        text="pergunta atual",
+        chat_type=chat_type,
+        chat_id=-100123 if chat_type != "private" else 999,
+        message_overrides=overrides,
+    )
+    response = invoke(harness, make_event(update))
+    assert response["statusCode"] == 200
+    assert len(harness.sqs.sent) == 1
+    return json.loads(harness.sqs.sent[0]["MessageBody"])
+
+
+def test_plain_topic_message_has_no_reply_to_key():
+    harness = make_deps(users={"111": "guest"})
+    update = make_update(
+        chat_type="supergroup",
+        chat_id=-100123,
+        from_id=111,
+        text="mensagem comum no tópico",
+        message_overrides={"message_thread_id": 42, "is_topic_message": True},
+    )
+    invoke(harness, make_event(update))
+    payload = json.loads(harness.sqs.sent[0]["MessageBody"])
+    assert "reply_to" not in payload
+    assert payload["message_thread_id"] == 42
+
+
+def test_reply_to_topic_anchor_is_ignored():
+    harness = make_deps(users={"111": "guest"})
+    anchor = {
+        "message_id": 42,
+        "chat": {"id": -100123, "type": "supergroup"},
+        "date": 1_700_000_000,
+        "forum_topic_created": {"name": "Agenda", "icon_color": 7322096},
+    }
+
+    payload = _payload_for_reply(
+        harness,
+        anchor,
+        extra_message={"message_thread_id": 42, "is_topic_message": True},
+        chat_type="supergroup",
+    )
+
+    assert "reply_to" not in payload
+
+
+def test_reply_to_empty_topic_root_without_service_field_is_ignored():
+    harness = make_deps(users={"111": "guest"})
+    root = {
+        "message_id": 42,
+        "chat": {"id": -100123, "type": "supergroup"},
+        "date": 1_700_000_000,
+    }
+
+    payload = _payload_for_reply(
+        harness,
+        root,
+        extra_message={"message_thread_id": 42, "is_topic_message": True},
+        chat_type="supergroup",
+    )
+
+    assert "reply_to" not in payload
+
+
+@pytest.mark.parametrize(
+    "service_fields",
+    [
+        {"forum_topic_created": {"name": "Agenda"}},
+        {"forum_topic_edited": {"name": "Agenda 2"}},
+        {"forum_topic_closed": {}},
+        {"forum_topic_reopened": {}},
+        {"general_forum_topic_hidden": {}},
+    ],
+)
+def test_reply_to_forum_service_messages_without_content_is_ignored(service_fields):
+    harness = make_deps(users={"111": "guest"})
+    reply = {
+        "message_id": 50,
+        "chat": {"id": -100123, "type": "supergroup"},
+        "date": 1_700_000_000,
+        **service_fields,
+    }
+
+    payload = _payload_for_reply(
+        harness,
+        reply,
+        extra_message={"message_thread_id": 42, "is_topic_message": True},
+        chat_type="supergroup",
+    )
+
+    assert "reply_to" not in payload
+
+
+def test_reply_to_user_text_enqueues_reply_context():
+    harness = make_deps()
+    reply = {
+        "message_id": 321,
+        "from": {"id": 222, "is_bot": False, "first_name": "Ana"},
+        "chat": {"id": 999, "type": "private"},
+        "date": 1_700_000_000,
+        "text": "mensagem original do usuário",
+    }
+
+    payload = _payload_for_reply(harness, reply)
+
+    assert payload["reply_to"] == {
+        "message_id": 321,
+        "from_is_bot": False,
+        "source": "text",
+        "text": "mensagem original do usuário",
+    }
+
+
+def test_reply_to_bot_message_marks_bot_author():
+    harness = make_deps()
+    reply = {
+        "message_id": 322,
+        "from": {"id": 999000, "is_bot": True, "first_name": "Harpy"},
+        "chat": {"id": 999, "type": "private"},
+        "date": 1_700_000_000,
+        "text": "resposta anterior do bot",
+    }
+
+    payload = _payload_for_reply(harness, reply)
+
+    assert payload["reply_to"]["from_is_bot"] is True
+    assert payload["reply_to"]["source"] == "text"
+    assert payload["reply_to"]["text"] == "resposta anterior do bot"
+
+
+def test_reply_without_from_falls_back_to_not_bot():
+    harness = make_deps()
+    reply = {
+        "message_id": 323,
+        "chat": {"id": 999, "type": "private"},
+        "text": "remetente ausente",
+    }
+
+    payload = _payload_for_reply(harness, reply)
+
+    assert payload["reply_to"]["from_is_bot"] is False
+
+
+def test_reply_with_quote_uses_selected_snippet_over_message_text():
+    harness = make_deps()
+    reply = {
+        "message_id": 324,
+        "from": {"id": 222, "is_bot": True},
+        "text": "texto completo da mensagem citada",
+        "caption": "legenda ignorada",
+    }
+
+    payload = _payload_for_reply(
+        harness,
+        reply,
+        extra_message={"quote": {"text": "  trecho selecionado  ", "position": 4}},
+    )
+
+    assert payload["reply_to"] == {
+        "message_id": 324,
+        "from_is_bot": True,
+        "source": "quote",
+        "text": "trecho selecionado",
+    }
+
+
+def test_reply_with_blank_quote_falls_back_to_reply_text():
+    harness = make_deps()
+    reply = {"message_id": 325, "from": {"id": 222, "is_bot": False}, "text": "texto real"}
+
+    payload = _payload_for_reply(harness, reply, extra_message={"quote": {"text": "   "}})
+
+    assert payload["reply_to"]["source"] == "text"
+    assert payload["reply_to"]["text"] == "texto real"
+
+
+def test_reply_to_photo_with_caption_includes_indicator():
+    harness = make_deps()
+    reply = {
+        "message_id": 326,
+        "from": {"id": 222, "is_bot": False},
+        "caption": "olha essa foto",
+        "photo": [
+            {"file_id": "small", "width": 90, "height": 90},
+            {"file_id": "large", "width": 1280, "height": 960},
+        ],
+    }
+
+    payload = _payload_for_reply(harness, reply)
+
+    assert payload["reply_to"] == {
+        "message_id": 326,
+        "from_is_bot": False,
+        "source": "caption",
+        "text": "olha essa foto",
+        "media": "[foto]",
+    }
+
+
+def test_reply_to_bot_markdown_document_includes_filename_and_caption():
+    harness = make_deps()
+    reply = {
+        "message_id": 327,
+        "from": {"id": 999000, "is_bot": True},
+        "caption": "Resumo longo\n\nFull response attached: harpy-admin-20261221-120000.md",
+        "document": {
+            "file_id": "doc-md",
+            "file_name": "harpy-admin-20261221-120000.md",
+            "mime_type": "text/markdown",
+        },
+    }
+
+    payload = _payload_for_reply(harness, reply)
+
+    assert payload["reply_to"]["from_is_bot"] is True
+    assert payload["reply_to"]["source"] == "caption"
+    assert payload["reply_to"]["media"] == "[documento: harpy-admin-20261221-120000.md]"
+    assert payload["reply_to"]["text"].startswith("Resumo longo")
+
+
+def test_reply_to_media_without_caption_uses_media_source():
+    harness = make_deps()
+    reply = {
+        "message_id": 328,
+        "from": {"id": 222, "is_bot": False},
+        "photo": [{"file_id": "only", "width": 800, "height": 600}],
+    }
+
+    payload = _payload_for_reply(harness, reply)
+
+    assert payload["reply_to"] == {
+        "message_id": 328,
+        "from_is_bot": False,
+        "source": "media",
+        "text": "",
+        "media": "[foto]",
+    }
+
+
+@pytest.mark.parametrize(
+    ("media_fields", "expected"),
+    [
+        ({"audio": {"file_id": "a1", "file_name": "musica.mp3"}}, "[áudio: musica.mp3]"),
+        ({"audio": {"file_id": "a1"}}, "[áudio]"),
+        ({"voice": {"file_id": "v1"}}, "[voz]"),
+        ({"document": {"file_id": "d1"}}, "[documento]"),
+        (
+            {"document": {"file_id": "d1", "file_name": "relatorio final.pdf"}},
+            "[documento: relatorio final.pdf]",
+        ),
+        ({"video": {"file_id": "v1", "file_name": "clip.mp4"}}, "[vídeo: clip.mp4]"),
+    ],
+)
+def test_reply_media_indicators(media_fields, expected):
+    harness = make_deps()
+    reply = {"message_id": 329, "from": {"id": 222, "is_bot": False}, **media_fields}
+
+    payload = _payload_for_reply(harness, reply)
+
+    assert payload["reply_to"]["source"] == "media"
+    assert payload["reply_to"]["text"] == ""
+    assert payload["reply_to"]["media"] == expected
+
+
+def test_reply_media_filename_is_sanitized_and_bounded():
+    harness = make_deps()
+    filename = "pasta/" + "a" * 120 + "\n[evil].md"
+    reply = {
+        "message_id": 330,
+        "document": {"file_id": "d1", "file_name": filename},
+    }
+
+    payload = _payload_for_reply(harness, reply)
+
+    media = payload["reply_to"]["media"]
+    assert media.startswith("[documento: pasta/")
+    assert "\n" not in media
+    assert media.endswith("…]")
+    assert len(media) <= len("[documento: ]") + handler.MAX_REPLY_MEDIA_FILENAME_CHARS + 1
+
+
+def test_reply_text_is_truncated_to_800_characters_with_ellipsis():
+    harness = make_deps()
+    long_text = "á" * 900
+    reply = {"message_id": 331, "from": {"id": 222, "is_bot": False}, "text": long_text}
+
+    payload = _payload_for_reply(harness, reply)
+
+    text = payload["reply_to"]["text"]
+    assert len(text) == 800
+    assert text == "á" * 799 + "…"
+
+
+def test_reply_text_at_800_characters_is_not_truncated():
+    harness = make_deps()
+    exact = "b" * 800
+    reply = {"message_id": 332, "text": exact}
+
+    payload = _payload_for_reply(harness, reply)
+
+    assert payload["reply_to"]["text"] == exact
+
+
+def test_reply_context_is_not_recursive():
+    harness = make_deps()
+    nested = {
+        "message_id": 100,
+        "from": {"id": 111, "is_bot": False},
+        "text": "mensagem ainda mais antiga",
+    }
+    reply = {
+        "message_id": 333,
+        "from": {"id": 222, "is_bot": False},
+        "text": "resposta direta",
+        "reply_to_message": nested,
+    }
+
+    payload = _payload_for_reply(harness, reply)
+
+    assert payload["reply_to"] == {
+        "message_id": 333,
+        "from_is_bot": False,
+        "source": "text",
+        "text": "resposta direta",
+    }
+    assert "mensagem ainda mais antiga" not in json.dumps(payload["reply_to"], ensure_ascii=False)
+
+
+def test_external_reply_without_reply_to_message_does_not_break():
+    harness = make_deps()
+    update = make_update(
+        text="respondendo a outro chat",
+        message_overrides={
+            "external_reply": {
+                "origin": {"type": "channel", "chat": {"id": -100555, "type": "channel"}},
+                "message_id": 77,
+            }
+        },
+    )
+
+    response = invoke(harness, make_event(update))
+
+    assert response["statusCode"] == 200
+    payload = json.loads(harness.sqs.sent[0]["MessageBody"])
+    assert "reply_to" not in payload
+
+
+def test_reply_to_message_without_content_is_ignored():
+    harness = make_deps()
+    reply = {"message_id": 334, "from": {"id": 222, "is_bot": False}, "text": "   "}
+
+    payload = _payload_for_reply(harness, reply)
+
+    assert "reply_to" not in payload
+
+
+def test_reply_text_is_never_logged(caplog):
+    harness = make_deps()
+    secret_reply = "segredo-da-mensagem-citada-987"
+    reply = {"message_id": 335, "from": {"id": 222, "is_bot": False}, "text": secret_reply}
+
+    with caplog.at_level("DEBUG"):
+        _payload_for_reply(harness, reply)
+
+    assert secret_reply not in caplog.text

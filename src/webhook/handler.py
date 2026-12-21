@@ -47,6 +47,9 @@ STOP_FAILED_MESSAGE = "Could not request stop right now. Please try again."
 STOP_COMMAND_NAMES = frozenset({"/stop", "/cancel"})
 MAX_ATTACHMENTS = 10
 IMAGE_MIME_PREFIX = "image/"
+MAX_REPLY_TEXT_CHARS = 800
+MAX_REPLY_MEDIA_FILENAME_CHARS = 80
+REPLY_TRUNCATION_SUFFIX = "…"
 
 
 @dataclass(frozen=True)
@@ -220,6 +223,8 @@ def _handle(event: dict[str, Any]) -> dict[str, Any]:
         )
         return _json_response(200, {"ok": True})
 
+    reply_to = _extract_reply_context(message)
+
     # The power-on notice is best-effort: Tuya/Telegram failures do not block enqueueing.
     _ensure_pc_awake(deps, chat_id, message_thread_id)
 
@@ -236,6 +241,8 @@ def _handle(event: dict[str, Any]) -> dict[str, Any]:
     }
     if attachments:
         payload["attachments"] = attachments
+    if reply_to is not None:
+        payload["reply_to"] = reply_to
     try:
         deps.sqs_client.send_message(
             QueueUrl=deps.queue_url,
@@ -532,6 +539,118 @@ def _largest_photo(photos: list[Any]) -> dict[str, Any] | None:
         return area, _non_negative_int(item.get("file_size"))
 
     return max(candidates, key=_area)
+
+
+def _extract_reply_context(message: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract strictly one level of reply context from ``reply_to_message``.
+
+    Only the directly replied message is considered (never a nested
+    ``reply_to_message`` or ``external_reply``). Forum topic anchors and
+    service messages without conversation content are ignored.
+    """
+    reply = message.get("reply_to_message")
+    if not isinstance(reply, dict):
+        return None
+    if _is_forum_service_message(reply):
+        return None
+    reply_message_id = reply.get("message_id")
+    if not _is_int(reply_message_id) or reply_message_id <= 0:
+        return None
+
+    sender = reply.get("from")
+    from_is_bot = isinstance(sender, dict) and sender.get("is_bot") is True
+    quote_text = _quoted_text(message)
+    reply_text = _non_blank_str(reply.get("text"))
+    caption_text = _non_blank_str(reply.get("caption"))
+    media = _reply_media_indicator(reply)
+
+    if quote_text:
+        source, content = "quote", quote_text
+    elif reply_text:
+        source, content = "text", reply_text
+    elif caption_text:
+        source, content = "caption", caption_text
+    elif media:
+        source, content = "media", ""
+    else:
+        # Service messages without conversation content (for example the forum
+        # topic root/anchor or forum_topic_edited/closed) produce no reply_to.
+        return None
+
+    reply_context: dict[str, Any] = {
+        "message_id": reply_message_id,
+        "from_is_bot": from_is_bot,
+        "source": source,
+        "text": _truncate_reply_text(content),
+    }
+    if media:
+        reply_context["media"] = media
+    return reply_context
+
+
+def _is_forum_service_message(reply: dict[str, Any]) -> bool:
+    """Return True for the root ``forum_topic_created`` service message."""
+    return reply.get("forum_topic_created") is not None
+
+
+def _quoted_text(message: dict[str, Any]) -> str:
+    quote = message.get("quote")
+    if not isinstance(quote, dict):
+        return ""
+    return _non_blank_str(quote.get("text"))
+
+
+def _non_blank_str(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _reply_media_indicator(reply: dict[str, Any]) -> str:
+    """Return short text indicators for media in the replied message."""
+    indicators: list[str] = []
+    photos = reply.get("photo")
+    if isinstance(photos, list) and any(
+        isinstance(item, dict) and isinstance(item.get("file_id"), str) and item["file_id"]
+        for item in photos
+    ):
+        indicators.append("[foto]")
+    document = reply.get("document")
+    if isinstance(document, dict):
+        indicators.append(_media_label("documento", document.get("file_name")))
+    audio = reply.get("audio")
+    if isinstance(audio, dict):
+        indicators.append(_media_label("áudio", audio.get("file_name")))
+    if isinstance(reply.get("voice"), dict):
+        indicators.append("[voz]")
+    video = reply.get("video")
+    if isinstance(video, dict):
+        indicators.append(_media_label("vídeo", video.get("file_name")))
+    animation = reply.get("animation")
+    if isinstance(animation, dict):
+        indicators.append(_media_label("animação", animation.get("file_name")))
+    if isinstance(reply.get("video_note"), dict):
+        indicators.append("[vídeo mensagem]")
+    if isinstance(reply.get("sticker"), dict):
+        indicators.append("[sticker]")
+    return " ".join(indicators)
+
+
+def _media_label(kind: str, raw_name: Any) -> str:
+    if isinstance(raw_name, str):
+        cleaned = "".join(
+            ch if ch >= " " and ch not in "[]\x7f" else " " for ch in raw_name
+        )
+        name = " ".join(cleaned.split())
+        if len(name) > MAX_REPLY_MEDIA_FILENAME_CHARS:
+            name = name[: MAX_REPLY_MEDIA_FILENAME_CHARS - 1] + REPLY_TRUNCATION_SUFFIX
+    else:
+        name = ""
+    return f"[{kind}: {name}]" if name else f"[{kind}]"
+
+
+def _truncate_reply_text(text: str) -> str:
+    if len(text) <= MAX_REPLY_TEXT_CHARS:
+        return text
+    return text[: MAX_REPLY_TEXT_CHARS - 1] + REPLY_TRUNCATION_SUFFIX
 
 
 def _extract_message_thread_id(message: dict[str, Any]) -> tuple[bool, int | None]:
