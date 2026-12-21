@@ -13,7 +13,7 @@ commands, ``/power/*`` routes) and the delayed power-cut consumer Lambda:
     }
 
 ``superseded_request_ids`` is only persisted when non-empty; it records
-previous pending requests that were replaced by a newer ``/pcoff confirm`` so
+previous pending requests that were replaced by a newer ``/pcoff`` so
 that a late ``/power/schedule-off`` for the old id is rejected explicitly.
 
 No request id, token or payload is ever logged by this module.

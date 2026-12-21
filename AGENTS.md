@@ -26,7 +26,7 @@ Lambda harpy-bot-webhook (python3.13, 128 MB, outside VPC)
    ├─ PARTNER_CHAT_ID (optional env var) → partner private chat routed to profile "partner"
    ├─ Tuya Cloud API (Western America, HMAC-SHA256)
    │    ├─ switch_1 == false → turns the PC on + notifies on Telegram (~30s)
-   │    ├─ /pcoff reads switch_1 only (never turns the PC on); /pcoff confirm never touches Tuya
+   │    ├─ /pcoff reads switch_1 (never turns the PC on) and enqueues pc_off directly
    │    └─ /power/schedule-off schedules the delayed switch_1=false (no immediate change)
    ├─ Telegram Bot API (sendMessage) — power-on notice, /stop, /pcoff and /pccancel replies
    ├─ SQS harpy-bot-queue (Standard) — versioned payload v=1
@@ -161,17 +161,19 @@ Files:
    - The Tuya wake check (`_ensure_pc_awake`) **and** any Tuya read are skipped, so `/stop`
      works without touching Tuya. The Lambda sends a best-effort acknowledgement; SQS
      failure returns a failure reply. The Telegram response is still `200 OK`.
-8. **Power commands (`/pcoff`, `/pcoff confirm`, `/pccancel`) — admin only, no Tuya wake:**
-   - `/pcoff` (no confirmation) reads `switch_1` via `get_switch_state()`. If OFF it replies
-     that the PC is already offline and enqueues nothing. If ON it asks for explicit
-     confirmation with `/pcoff confirm`, warning about the delayed outlet cut and that
-     `/pccancel` cancels it. (No inline button: `callback_query` is not enabled in the
-     webhook; `allowed_updates` is `["message"]`.)
-   - `/pcoff confirm` generates `request_id` (UUID) + `requested_at`, marks any previous
-     pending (`requested`/`scheduled`) request as superseded in the state and writes
-     `status: "requested"` to `/harpy-bot/power-state`, then sends
-     `action: "pc_off"` with `ttl_seconds: 60` to `harpy-bot-control-queue`. It never turns
-     the outlet off. SQS failure marks the state `cancelled` and replies failure.
+8. **Power commands (`/pcoff`, `/pccancel`) — admin only, no Tuya wake:**
+   - `/pcoff` reads `switch_1` via `get_switch_state()`. If OFF it replies that the PC is
+     already offline and enqueues nothing. If ON it triggers the shutdown flow directly (the
+     host watcher's ~30s cancel window aborted by `/pccancel` is the safety net): it
+     generates `request_id` (UUID) + `requested_at`, marks any previous pending
+     (`requested`/`scheduled`) request as superseded in the state, writes
+     `status: "requested"` to `/harpy-bot/power-state` and sends `action: "pc_off"` with
+     `ttl_seconds: 60` to `harpy-bot-control-queue`. It never turns the outlet off. SQS
+     failure marks the state `cancelled` and replies failure. It replies with a single
+     acknowledgement message (`PC_OFF_SCHEDULED_MESSAGE`); the worker must not send a
+     duplicate success reply for `pc_off` (it only reports real failures). Only `/pcoff`
+     with no arguments is accepted. (No inline button: `callback_query` is not enabled in
+     the webhook; `allowed_updates` is `["message"]`.)
    - `/pccancel` reads `active_request_id` from the state (or generates a control UUID when
      no state is stored), writes `status: "cancelled"` + `cancelled_at` and sends
      `action: "pc_cancel"` with that `request_id` to the control queue. Cancellation is
@@ -299,10 +301,12 @@ Exact payloads produced by the webhook Lambda (shared contract with `harpy-bot-a
 
 Rules: only the `admin` profile triggers `stop_all`, `pc_off` or `pc_cancel` (validated
 both here and in the worker); unknown actions are logged and ignored by the worker. The
-same `request_id` (UUID) is created at `/pcoff confirm` and follows the whole flow:
-`pc_off` → `shutdown-request.json` → `/power/schedule-off` → `/power/cancel-off` →
-`pc_cancel` / `cancel-request.json`. The worker replies in Telegram using the chat
-fields; it never calls an LLM for these actions.
+same `request_id` (UUID) is created at `/pcoff` and follows
+the whole flow: `pc_off` → `shutdown-request.json` → `/power/schedule-off` →
+`/power/cancel-off` → `pc_cancel` / `cancel-request.json`. The Lambda sends the immediate
+reply for `/pcoff` and `/pccancel`; the worker uses the chat fields only for
+real failures (missing/unwritable power dir, write failure) and never calls an LLM for
+these actions.
 
 ### Delayed power-cut queue (`v = 1`, `harpy-bot-power-delay-queue`)
 
@@ -332,7 +336,7 @@ Only the consumer Lambda reads this queue; it is never `harpy-bot-control-queue`
 ```
 
 `requested_at`/`cancelled_at` may be `null`; `updated_at` is epoch seconds.
-`superseded_request_ids` (bounded list) is added only when a newer `/pcoff confirm`
+`superseded_request_ids` (bounded list) is added only when a newer `/pcoff`
 replaces a pending `requested`/`scheduled` request. The initial value is `{}`.
 
 ### Power API routes (host `power_watcher` → Function URL)
@@ -534,7 +538,8 @@ read and execute `.claude/skills/provision-aws/SKILL.md` directly when asked.
   `/stop` → `stop_all`, `/stop all` and `/cancel` aliases, admin-only rejection (no Tuya
   calls), invalid arguments, control queue send/ack failures, caption/regular-text
   filtering, missing `SQS_CONTROL_QUEUE_URL`; `/pcoff` switch ON/OFF/Tuya failure,
-  confirmation prompt, `/pcoff confirm` UUID/state/superseded/rollback, `/pccancel` with
+  direct enqueue with a single Telegram reply, invalid arguments (any argument is
+  rejected with the usage reply), UUID/state/superseded/rollback, `/pccancel` with
   and without stored state and idempotency. Power routes cover Bearer auth separation
   (missing/invalid/crossed Telegram secret/Bearer, case-insensitive header, SSM failure,
   empty token), `/power/schedule-off` default/custom/invalid delay, cancelled/superseded/
@@ -638,10 +643,10 @@ gh secret set TELEGRAM_BOT_TOKEN -R leomachadop/harpy-iac
    (SecureString), `/harpy-bot/power-state`, `harpy-bot-power-delay-queue`, the webhook
    env/IAM updates and `harpy-bot-power-consumer`.
 3. Verify `POST /power/schedule-off` and `POST /power/cancel-off` reject missing/invalid
-   Bearer (`401`) and accept the configured token; run `/pcoff confirm`, `/pccancel` and
+   Bearer (`401`) and accept the configured token; run `/pcoff`, `/pccancel` and
    the full flow with `DRY_RUN=1` (no real Tuya cut, no OS shutdown).
 4. Only after the dry-run cycle passes, remove `DRY_RUN=1` for the first real shutdown.
-   Confirm the Token is never printed by the watcher or Lambda logs, and that
+   Verify the Token is never printed by the watcher or Lambda logs, and that
    `GET /power-api-token` requires decryption.
 
 
