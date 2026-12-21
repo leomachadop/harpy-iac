@@ -1,4 +1,4 @@
-"""Telegram power commands: /pcoff, /pcoff confirm and /pccancel."""
+"""Telegram power commands: /pcoff and /pccancel."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ def seeded_state(**overrides):
     return state
 
 
-@pytest.mark.parametrize("text", ["/pcoff", "/pcoff confirm", "/pccancel"])
+@pytest.mark.parametrize("text", ["/pcoff", "/pccancel"])
 def test_power_commands_are_rejected_for_non_admin(text):
     harness = make_deps(users={"222": "guest"})
 
@@ -55,72 +55,18 @@ def test_power_commands_are_rejected_for_non_admin(text):
     assert telegram_text(harness) == handler.POWER_ADMIN_ONLY_MESSAGE
 
 
-def test_pcoff_asks_confirmation_when_switch_is_on_without_enqueue_or_state():
+@pytest.mark.parametrize(
+    "text",
+    ["/pcoff", "/pcoff@harpy_leo_bot", "/PCOFF"],
+)
+def test_pcoff_enqueues_pc_off_directly_with_single_reply(text):
     harness = make_deps(users={"111": "admin"}, switch_state=True)
 
-    response = invoke(harness, make_event(make_update(text="/pcoff", from_id=111, chat_id=555)))
+    response = invoke(harness, make_event(make_update(text=text, from_id=111, chat_id=555)))
 
     assert response["statusCode"] == 200
     assert harness.tuya.switch_calls == 1
     assert harness.tuya.ensure_calls == 0
-    assert harness.sqs.sent == []
-    assert harness.ssm.put_calls == []
-    text = telegram_text(harness)
-    assert text == handler.PC_OFF_CONFIRM_MESSAGE
-    assert "/pcoff confirm" in text
-    assert "/pccancel" in text
-
-
-def test_pcoff_replies_already_off_when_switch_is_off_without_enqueue():
-    harness = make_deps(users={"111": "admin"}, switch_state=False)
-
-    response = invoke(harness, make_event(make_update(text="/pcoff", from_id=111, chat_id=555)))
-
-    assert response["statusCode"] == 200
-    assert harness.tuya.switch_calls == 1
-    assert harness.tuya.ensure_calls == 0
-    assert harness.sqs.sent == []
-    assert harness.ssm.put_calls == []
-    assert telegram_text(harness) == handler.PC_ALREADY_OFF_MESSAGE
-
-
-def test_pcoff_tuya_failure_replies_error_without_enqueue(caplog):
-    caplog.set_level(logging.DEBUG)
-    harness = make_deps(
-        users={"111": "admin"},
-        switch_error=tuya_client.TuyaError("tuya_http_error", status_code=502),
-    )
-
-    response = invoke(harness, make_event(make_update(text="/pcoff", from_id=111, chat_id=555)))
-
-    assert response["statusCode"] == 200
-    assert harness.sqs.sent == []
-    assert harness.ssm.put_calls == []
-    assert telegram_text(harness) == handler.PC_CHECK_FAILED_MESSAGE
-    assert "action=tuya" in caplog.text
-    assert "status_code=502" in caplog.text
-
-
-@pytest.mark.parametrize("text", ["/pcoff now", "/pcoff confirm now", "/pccancel now", "/pcoff@"])
-def test_power_invalid_arguments_reply_usage_without_side_effects(text):
-    harness = make_deps(users={"111": "admin"})
-
-    response = invoke(harness, make_event(make_update(text=text, from_id=111, chat_id=555)))
-
-    assert response["statusCode"] == 200
-    assert harness.sqs.sent == []
-    assert harness.tuya.switch_calls == 0
-    assert harness.tuya.ensure_calls == 0
-    assert telegram_text(harness) == handler.POWER_USAGE_MESSAGE
-
-
-@pytest.mark.parametrize("text", ["/pcoff confirm", "/pcoff@harpy_leo_bot confirm", "/PCOFF CONFIRM"])
-def test_pcoff_confirm_generates_request_id_persists_state_and_enqueues_pc_off(text):
-    harness = make_deps(users={"111": "admin"})
-
-    response = invoke(harness, make_event(make_update(text=text, from_id=111, chat_id=555)))
-
-    assert response["statusCode"] == 200
     assert len(harness.sqs.sent) == 1
     sent = harness.sqs.sent[0]
     assert sent["QueueUrl"] == TEST_CONTROL_QUEUE_URL
@@ -141,8 +87,6 @@ def test_pcoff_confirm_generates_request_id_persists_state_and_enqueues_pc_off(t
         "message_id": 789,
         "message_thread_id": None,
     }
-    assert harness.tuya.switch_calls == 0
-    assert harness.tuya.ensure_calls == 0
     assert harness.ssm.state() == {
         "active_request_id": request_id,
         "status": "requested",
@@ -150,11 +94,57 @@ def test_pcoff_confirm_generates_request_id_persists_state_and_enqueues_pc_off(t
         "cancelled_at": None,
         "updated_at": 1_700_000_000,
     }
+    # Exactly one Telegram message: the immediate Lambda reply.
+    assert len(harness.urlopen.requests) == 1
     assert telegram_text(harness) == handler.PC_OFF_SCHEDULED_MESSAGE
 
 
+def test_pcoff_replies_already_off_when_switch_is_off_without_enqueue():
+    harness = make_deps(users={"111": "admin"}, switch_state=False)
+
+    response = invoke(harness, make_event(make_update(text="/pcoff", from_id=111, chat_id=555)))
+
+    assert response["statusCode"] == 200
+    assert harness.tuya.switch_calls == 1
+    assert harness.tuya.ensure_calls == 0
+    assert harness.sqs.sent == []
+    assert harness.ssm.put_calls == []
+    assert len(harness.urlopen.requests) == 1
+    assert telegram_text(harness) == handler.PC_ALREADY_OFF_MESSAGE
+
+
+def test_pcoff_tuya_failure_replies_error_without_enqueue(caplog):
+    caplog.set_level(logging.DEBUG)
+    harness = make_deps(
+        users={"111": "admin"},
+        switch_error=tuya_client.TuyaError("tuya_http_error", status_code=502),
+    )
+
+    response = invoke(harness, make_event(make_update(text="/pcoff", from_id=111, chat_id=555)))
+
+    assert response["statusCode"] == 200
+    assert harness.sqs.sent == []
+    assert harness.ssm.put_calls == []
+    assert telegram_text(harness) == handler.PC_CHECK_FAILED_MESSAGE
+    assert "action=tuya" in caplog.text
+    assert "status_code=502" in caplog.text
+
+
+@pytest.mark.parametrize("text", ["/pcoff now", "/pccancel now", "/pcoff@"])
+def test_power_invalid_arguments_reply_usage_without_side_effects(text):
+    harness = make_deps(users={"111": "admin"})
+
+    response = invoke(harness, make_event(make_update(text=text, from_id=111, chat_id=555)))
+
+    assert response["statusCode"] == 200
+    assert harness.sqs.sent == []
+    assert harness.tuya.switch_calls == 0
+    assert harness.tuya.ensure_calls == 0
+    assert telegram_text(harness) == handler.POWER_USAGE_MESSAGE
+
+
 @pytest.mark.parametrize("previous_status", ["requested", "scheduled"])
-def test_pcoff_confirm_marks_previous_pending_request_as_superseded(previous_status):
+def test_pcoff_marks_previous_pending_request_as_superseded(previous_status):
     previous_id = "11111111-1111-4111-8111-111111111111"
     harness = make_deps(
         users={"111": "admin"},
@@ -165,7 +155,7 @@ def test_pcoff_confirm_marks_previous_pending_request_as_superseded(previous_sta
         ),
     )
 
-    response = invoke(harness, make_event(make_update(text="/pcoff confirm", from_id=111)))
+    response = invoke(harness, make_event(make_update(text="/pcoff", from_id=111)))
 
     assert response["statusCode"] == 200
     payload = json.loads(harness.sqs.sent[0]["MessageBody"])
@@ -177,27 +167,27 @@ def test_pcoff_confirm_marks_previous_pending_request_as_superseded(previous_sta
     assert state["superseded_request_ids"] == [previous_id]
 
 
-def test_pcoff_confirm_does_not_supersede_completed_request():
+def test_pcoff_does_not_supersede_completed_request():
     previous_id = "11111111-1111-4111-8111-111111111111"
     harness = make_deps(
         users={"111": "admin"},
         power_state=seeded_state(active_request_id=previous_id, status="completed"),
     )
 
-    invoke(harness, make_event(make_update(text="/pcoff confirm", from_id=111)))
+    invoke(harness, make_event(make_update(text="/pcoff", from_id=111)))
 
     state = harness.ssm.state()
     assert state["status"] == "requested"
     assert "superseded_request_ids" not in state
 
 
-def test_pcoff_confirm_sqs_failure_marks_state_cancelled_and_replies_failure():
+def test_pcoff_sqs_failure_marks_state_cancelled_and_replies_failure():
     harness = make_deps(
         users={"111": "admin"},
         sqs_error=FakeAwsClientError("AccessDenied", 403),
     )
 
-    response = invoke(harness, make_event(make_update(text="/pcoff confirm", from_id=111)))
+    response = invoke(harness, make_event(make_update(text="/pcoff", from_id=111)))
 
     assert response["statusCode"] == 200
     state = harness.ssm.state()
@@ -207,13 +197,13 @@ def test_pcoff_confirm_sqs_failure_marks_state_cancelled_and_replies_failure():
     assert telegram_text(harness) == handler.PC_OFF_FAILED_MESSAGE
 
 
-def test_pcoff_confirm_state_write_failure_does_not_enqueue():
+def test_pcoff_state_write_failure_does_not_enqueue():
     harness = make_deps(
         users={"111": "admin"},
         power_write_failure=FakeAwsClientError("AccessDenied", 403),
     )
 
-    response = invoke(harness, make_event(make_update(text="/pcoff confirm", from_id=111)))
+    response = invoke(harness, make_event(make_update(text="/pcoff", from_id=111)))
 
     assert response["statusCode"] == 200
     assert harness.sqs.sent == []
@@ -317,7 +307,7 @@ def test_power_commands_with_caption_are_not_treated_as_commands():
         text=None,
         from_id=111,
         message_overrides={
-            "caption": "/pcoff confirm",
+            "caption": "/pcoff",
             "photo": [{"file_id": "photo-1", "width": 10, "height": 10, "file_size": 100}],
         },
     )

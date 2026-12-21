@@ -64,12 +64,8 @@ STOP_FAILED_MESSAGE = "Could not request stop right now. Please try again."
 STOP_COMMAND_NAMES = frozenset({"/stop", "/cancel"})
 POWER_COMMAND_NAMES = frozenset({"/pcoff", "/pccancel"})
 POWER_ADMIN_ONLY_MESSAGE = "Only the admin profile can control the PC power."
-POWER_USAGE_MESSAGE = "Usage: /pcoff [confirm] or /pccancel"
+POWER_USAGE_MESSAGE = "Usage: /pcoff or /pccancel"
 PC_ALREADY_OFF_MESSAGE = "The PC is already offline (the Tuya outlet is off). Nothing was scheduled."
-PC_OFF_CONFIRM_MESSAGE = (
-    "To cut power to the PC, send /pcoff confirm. The PC will stop the stack and then "
-    "cut the Tuya outlet after a delay. Cancel anytime with /pccancel."
-)
 PC_OFF_SCHEDULED_MESSAGE = (
     "PC shutdown request accepted. The PC will stop the stack and cut the outlet after "
     "the delay. Send /pccancel to cancel."
@@ -95,7 +91,7 @@ class StopCommand:
 
 @dataclass(frozen=True)
 class PowerCommand:
-    """Parsed ``/pcoff`` (request/confirm) or ``/pccancel`` command."""
+    """Parsed ``/pcoff`` or ``/pccancel`` command."""
 
     action: str
     error: str | None = None
@@ -393,7 +389,7 @@ def _parse_stop_command(raw_text: Any) -> StopCommand | None:
 
 
 def _parse_power_command(raw_text: Any) -> PowerCommand | None:
-    """Parse ``/pcoff [confirm]`` and ``/pccancel`` commands."""
+    """Parse ``/pcoff`` and ``/pccancel`` commands (no arguments accepted)."""
     parsed = _parse_slash_command(raw_text, POWER_COMMAND_NAMES)
     if parsed is None:
         return None
@@ -407,8 +403,6 @@ def _parse_power_command(raw_text: Any) -> PowerCommand | None:
         return PowerCommand(action="cancel", error="invalid_arguments")
     if not args:
         return PowerCommand(action="request")
-    if len(args) == 1 and args[0].lower() == "confirm":
-        return PowerCommand(action="confirm")
     return PowerCommand(action="request", error="invalid_arguments")
 
 
@@ -531,14 +525,12 @@ def _handle_power_command(
         "message_thread_id": message_thread_id,
     }
     if command.action == "request":
-        _handle_pcoff_request(deps, **context)
-    elif command.action == "confirm":
-        _handle_pcoff_confirm(deps, **context)
+        _handle_pcoff(deps, **context)
     else:
         _handle_pccancel(deps, **context)
 
 
-def _handle_pcoff_request(
+def _handle_pcoff(
     deps: Dependencies,
     *,
     profile: str,
@@ -548,7 +540,12 @@ def _handle_pcoff_request(
     message_id: int,
     message_thread_id: int | None,
 ) -> None:
-    """``/pcoff`` without confirmation: read switch_1 and ask for explicit confirmation."""
+    """``/pcoff``: enqueue pc_off when the outlet is on.
+
+    Safety comes from the host cancel window (~30s) that ``/pccancel`` aborts.
+    Only ``switch_1`` is read here (never turned on or off): when the outlet is
+    already OFF the owner is told nothing was scheduled.
+    """
     try:
         switch_on = bool(deps.tuya.get_switch_state())
     except Exception as exc:  # noqa: BLE001
@@ -560,21 +557,7 @@ def _handle_pcoff_request(
         _try_send_reply(deps, chat_id, PC_ALREADY_OFF_MESSAGE, message_thread_id)
         logger.info("power_command outcome=already_off action=pcoff")
         return
-    _try_send_reply(deps, chat_id, PC_OFF_CONFIRM_MESSAGE, message_thread_id)
-    logger.info("power_command outcome=confirmation_required action=pcoff")
 
-
-def _handle_pcoff_confirm(
-    deps: Dependencies,
-    *,
-    profile: str,
-    chat_id: int,
-    chat_type: str,
-    from_id: int,
-    message_id: int,
-    message_thread_id: int | None,
-) -> None:
-    """``/pcoff confirm``: persist status=requested and enqueue pc_off (no Tuya call)."""
     if deps.power_state_store is None or not deps.control_queue_url:
         _try_send_reply(deps, chat_id, PC_OFF_FAILED_MESSAGE, message_thread_id)
         logger.warning("power_command outcome=failed reason=power_control_unavailable action=pc_off")

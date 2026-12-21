@@ -97,12 +97,13 @@ src/webhook/
    sends `{"v":1,"action":"stop_all","request_id":"<uuid>","requested_at":<epoch>,...}`
    to `harpy-bot-control-queue`, without any Tuya call (no wake, no switch read).
    Non-admin profiles get a rejection reply and nothing is enqueued.
-7. **Power control (`/pcoff`, `/pcoff confirm`, `/pccancel`) — admin only, no Tuya wake:**
-   - `/pcoff` reads `switch_1`; OFF → “already offline” with nothing enqueued; ON → asks
-     for `/pcoff confirm` (warns about the delayed outlet cut and `/pccancel`).
-   - `/pcoff confirm` creates a UUID `request_id`, marks any previous pending request as
-     superseded, writes `status: "requested"` to `/harpy-bot/power-state` and enqueues
-     `action: "pc_off"` with `ttl_seconds: 60` (never turns the outlet off).
+7. **Power control (`/pcoff`, `/pccancel`) — admin only, no Tuya wake:**
+   - `/pcoff` reads `switch_1`; OFF → “already offline” with nothing enqueued; ON → it
+     immediately creates a UUID `request_id`, marks any previous pending request as
+     superseded, writes `status: "requested"` to `/harpy-bot/power-state`, enqueues
+     `action: "pc_off"` with `ttl_seconds: 60` (never turns the outlet off) and replies
+     with a single acknowledgement (the `/pccancel` cancel window on the host is the
+     safety net); the worker does not send a second Telegram message on success.
    - `/pccancel` reads `active_request_id` (or a control UUID), writes
      `status: "cancelled"` + `cancelled_at` and enqueues `action: "pc_cancel"` with that id.
 8. **Power API routes (`POST /power/schedule-off`, `POST /power/cancel-off`):**
@@ -261,7 +262,7 @@ Host/env names shared with `harpy-bot-agent`: `HARPY_POWER_API_URL` (Function UR
    `DRY_RUN=1`.
 2. Configure the `/harpy-bot/power-api-token` secret (GitHub secret `POWER_API_TOKEN` /
    `TF_VAR_power_api_token`) and deploy `harpy-iac` (no `apply` from this PR).
-3. Run the full `/pcoff confirm` + `/pccancel` + shutdown cycle with `DRY_RUN=1`.
+3. Run the full `/pcoff` + `/pccancel` + shutdown cycle with `DRY_RUN=1`.
 4. Only then remove `DRY_RUN=1` for the first real shutdown.
 
 Register the Telegram webhook with the Function URL and the same `secret_token`:
