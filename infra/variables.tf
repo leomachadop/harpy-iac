@@ -95,3 +95,14 @@ variable "log_retention_days" {
     error_message = "log_retention_days must be between 1 and 7 to keep cost at zero."
   }
 }
+
+variable "power_api_token" {
+  description = "Initial value for the /harpy-bot/power-api-token SSM SecureString, used as Bearer token by the /power/* routes. Use a random value of at least 24 characters; after creation it is updated directly in SSM (ignore_changes)."
+  type        = string
+  sensitive   = true
+
+  validation {
+    condition     = length(var.power_api_token) >= 16
+    error_message = "power_api_token must be at least 16 characters."
+  }
+}

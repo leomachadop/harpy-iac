@@ -20,19 +20,26 @@ Lambda Function URL (authorization_type = NONE — no API Gateway)
    │
    ▼
 Lambda harpy-bot-webhook (python3.13, 128 MB, outside VPC)
-   ├─ SSM  /harpy-bot/telegram-webhook-secret  (SecureString) → validates origin (403 if invalid)
+   ├─ SSM  /harpy-bot/telegram-webhook-secret  (SecureString) → validates Telegram origin (403 if invalid)
    ├─ SSM  /harpy-bot/allowed-users            (String, JSON) → allowlist by from.id, 60s cache
    ├─ SSM  /harpy-bot/group-profiles           (String, JSON) → optional supergroup → profile map, 60s cache
+   ├─ SSM  /harpy-bot/power-api-token          (SecureString) → Bearer auth for /power/* (hmac.compare_digest)
+   ├─ SSM  /harpy-bot/power-state              (String, JSON) → active_request_id/status/requested_at/cancelled_at/updated_at
+   ├─ Telegram webhook route (secret header only) + /power/* routes (Bearer only, never crossed)
    ├─ PARTNER_CHAT_ID (optional env var)       → partner private chat → profile "partner"
    ├─ Tuya Cloud API (Western America, HMAC-SHA256)
    │    ├─ switch_1 == false → turns the PC on + notifies on Telegram (~30s)
-   │    └─ /stop reads switch_1 only (never turns the PC on)
-   ├─ Telegram Bot API (sendMessage) — power-on notice when the PC was off; /stop ack
+   │    └─ /pcoff reads switch_1 only; delayed switch_1=false is sent by the consumer Lambda
+   ├─ Telegram Bot API (sendMessage) — power-on notice, /stop, /pcoff and /pccancel replies
    ├─ SQS  harpy-bot-queue (Standard) — versioned payload v=1
-   └─ SQS  harpy-bot-control-queue (Standard) — out-of-band /stop control payload v=1
+   ├─ SQS  harpy-bot-control-queue (Standard) — stop_all / pc_off / pc_cancel payloads
+   └─ SQS  harpy-bot-power-delay-queue (Standard, DelaySeconds 1..900)
                                         │
                                         ▼
-                      Local agent (Windows) — SQS consumer + control listener
+                 Lambda harpy-bot-power-consumer (delay queue, re-checks power-state,
+                 only then Tuya switch_1=false → status completed)
+                                        │
+                      Local agent (Windows) — SQS consumer + control listener + power_watcher
 ```
 
 ## Repository structure
@@ -45,17 +52,19 @@ requirements-dev.txt              # test-only dependencies (pytest, boto3)
 infra/
   main.tf                         # terraform + AWS provider + default_tags
   variables.tf                    # input variables (with validations)
-  sqs.tf                          # harpy-bot-queue + harpy-bot-control-queue
-  ssm.tf                          # SSM parameters (allowlist + webhook secret)
-  iam.tf                          # Lambda role and least-privilege policy
-  lambda.tf                       # Lambda, log group (7 days), Function URL and permissions
-  outputs.tf                      # Function URL, queue URL, parameter names, etc.
+  sqs.tf                          # bot queue + control queue + power delay queue
+  ssm.tf                          # SSM parameters (allowlist, webhook secret, power token/state)
+  iam.tf                          # webhook + power consumer roles/policies
+  lambda.tf                       # webhook Lambda/Function URL + power consumer Lambda/trigger
+  outputs.tf                      # Function URL, queue URLs, parameter names, etc.
   .terraform.lock.hcl             # provider lock file (versioned)
   terraform.tfvars.example        # local variables example with placeholders
 src/webhook/
-  handler.py                      # entrypoint handler.lambda_handler
+  handler.py                      # entrypoint handler.lambda_handler (Telegram + /power/* routes)
   users_store.py                  # SSM parameter TTL cache + dynamic allowlist
-  tuya_client.py                  # Tuya client (HMAC-SHA256, token, switch_1)
+  tuya_client.py                  # Tuya client (HMAC-SHA256, token, switch_1 on/off)
+  power_store.py                  # /harpy-bot/power-state JSON helpers (SSM)
+  power_consumer.py               # delayed switch_1=false consumer Lambda
   tests/                          # unit tests (pytest) with fakes, no network/AWS
 .github/workflows/terraform.yml   # CI: fmt, validate, pytest and plan on PRs to main
 ```
@@ -63,7 +72,10 @@ src/webhook/
 ## Business rules (summary)
 
 1. **Origin:** the `X-Telegram-Bot-Api-Secret-Token` header is compared against the secret
-   at `/harpy-bot/telegram-webhook-secret`. Invalid or missing → `403 Forbidden`.
+   at `/harpy-bot/telegram-webhook-secret`. Invalid or missing → `403 Forbidden`. This
+   applies only to the Telegram webhook route (`/`); the `/power/*` routes accept only
+   `Authorization: Bearer <token>` validated against `/harpy-bot/power-api-token` and
+   never accept the Telegram secret (nor does `/` accept a Bearer token).
 2. **Dynamic allowlist by `from.id` and partner routing:** read from
    `/harpy-bot/allowed-users` (JSON) with a 60-second cache. `from.id` not in the JSON
    → silently ignored with `200 OK`, except for the configured partner private chat.
@@ -81,14 +93,33 @@ src/webhook/
 4. **Tuya:** checks `switch_1`; if `false`, turns the device on and sends a Telegram
    message saying the PC is powering on (~30s). If `true`, no notice is sent.
 5. **SQS:** always enqueues the versioned payload (even if Tuya/Telegram fail).
-6. **Stop commands:** `/stop` and `/cancel` (current chat/topic) and `/stop all` (admin
-   profile only) skip the Tuya power-on, read `switch_1` without turning it on (PC off →
-   “Nothing is running right now.” without enqueueing), send a versioned control payload to
-   `harpy-bot-control-queue` and acknowledge in the topic. Without
-   `SQS_CONTROL_QUEUE_URL` they fall back to the legacy enqueue.
-7. **Errors and privacy:** every exception is caught and logged with only its type +
-   status code (never message text, tokens or secrets). The Lambda always replies
-   `200 OK` to Telegram, except for an invalid secret (`403`).
+6. **Global stop (`/stop`, `/stop all`, `/cancel`, `/cancel all`) — admin only:**
+   sends `{"v":1,"action":"stop_all","request_id":"<uuid>","requested_at":<epoch>,...}`
+   to `harpy-bot-control-queue`, without any Tuya call (no wake, no switch read).
+   Non-admin profiles get a rejection reply and nothing is enqueued.
+7. **Power control (`/pcoff`, `/pcoff confirm`, `/pccancel`) — admin only, no Tuya wake:**
+   - `/pcoff` reads `switch_1`; OFF → “already offline” with nothing enqueued; ON → asks
+     for `/pcoff confirm` (warns about the delayed outlet cut and `/pccancel`).
+   - `/pcoff confirm` creates a UUID `request_id`, marks any previous pending request as
+     superseded, writes `status: "requested"` to `/harpy-bot/power-state` and enqueues
+     `action: "pc_off"` with `ttl_seconds: 60` (never turns the outlet off).
+   - `/pccancel` reads `active_request_id` (or a control UUID), writes
+     `status: "cancelled"` + `cancelled_at` and enqueues `action: "pc_cancel"` with that id.
+8. **Power API routes (`POST /power/schedule-off`, `POST /power/cancel-off`):**
+   authenticated only by `Authorization: Bearer <token>` validated in constant time
+   (`hmac.compare_digest`) against `/harpy-bot/power-api-token`; the Telegram secret and
+   Bearer credentials are never accepted on the other route. `schedule-off` rejects
+   (`409`) cancelled/superseded/mismatched/completed requests, sets `status: "scheduled"`
+   and sends `{"v":1,"action":"switch_off","request_id":"<uuid>","delay_seconds":180}`
+   to the dedicated **`harpy-bot-power-delay-queue`** with `DelaySeconds` (default 180,
+   1..900). `cancel-off` marks the matching request `cancelled`. The consumer Lambda
+   (`harpy-bot-power-consumer`) re-reads `/harpy-bot/power-state` before sending
+   `switch_1 = false`, aborts on cancelled/mismatched/not-scheduled state, then sets
+   `status: "completed"`. No energy-consumption reading exists.
+9. **Errors and privacy:** every exception is caught and logged with only its type +
+   status code (never message text, tokens or secrets). The Telegram route always replies
+   `200 OK`, except for an invalid secret (`403`). `/power/*` routes return proper HTTP
+   errors (`400/401/404/405/409/500/503`) and never `200` on failure.
 
 ### SQS payload (`v = 1`)
 
@@ -171,6 +202,7 @@ aws ssm put-parameter \
 | Secret | `TUYA_DEVICE_ID` | Tuya device ID that powers on the PC (`switch_1`). |
 | Secret | `ALLOWED_USERS_JSON` | Initial allowlist: `{"<from.id>":"<profile>"}`. |
 | Secret | `PARTNER_CHAT_ID` | Optional Telegram chat_id of the partner private chat routed to `partner`. |
+| Secret | `POWER_API_TOKEN` | Initial value of `/harpy-bot/power-api-token` (SecureString); same value as `HARPY_POWER_API_TOKEN` on the host `power_watcher`. |
 
 ```bash
 gh variable set AWS_REGION --body "sa-east-1" --repo <owner>/<repo>
@@ -196,6 +228,7 @@ export TF_VAR_tuya_client_id="<access-id>"
 export TF_VAR_tuya_client_secret="<access-secret>"
 export TF_VAR_tuya_device_id="<device-id>"
 export TF_VAR_allowed_users_json='{"12345678":"admin"}'
+export TF_VAR_power_api_token="<random-power-api-token-24+-chars>"  # openssl rand -hex 32
 # Optional: partner private chat routed to profile "partner" (empty disables it)
 export TF_VAR_partner_chat_id="<partner-telegram-chat-id>"
 # Optional (defaults): TF_VAR_aws_region=sa-east-1, TF_VAR_tuya_base_url=https://openapi.tuyaus.com
@@ -206,7 +239,30 @@ terraform -chdir=infra plan
 terraform -chdir=infra apply
 
 terraform -chdir=infra output -raw lambda_function_url
+terraform -chdir=infra output -raw power_api_base_url   # HARPY_POWER_API_URL for the host watcher
 ```
+
+Power control parameters (SSM Standard):
+- `/harpy-bot/power-api-token` — `SecureString` Bearer token for `POST /power/schedule-off`
+  and `POST /power/cancel-off` (constant-time `hmac.compare_digest`). Never commit the
+  value; rotate in SSM (`ignore_changes`) and update `HARPY_POWER_API_TOKEN` on the host.
+- `/harpy-bot/power-state` — `String` JSON `{active_request_id, status, requested_at,
+  cancelled_at, updated_at}` (`status`: `requested | scheduled | cancelled | completed`).
+
+Host/env names shared with `harpy-bot-agent`: `HARPY_POWER_API_URL` (Function URL above),
+`HARPY_POWER_API_TOKEN` (same value as `/harpy-bot/power-api-token`), `HARPY_POWER_DIR`
+(`/run/harpy-power` inside the worker container), `HARPY_COMPOSE_DIR` /
+`HARPY_COMPOSE_FILE`, `HARPY_POWER_ON_API_ERROR` (`continue` default or `abort`) and
+`DRY_RUN=1` for safe tests.
+
+### Power control production order
+
+1. Merge and deploy `harpy-bot-agent`, then configure the host `power_watcher` with
+   `DRY_RUN=1`.
+2. Configure the `/harpy-bot/power-api-token` secret (GitHub secret `POWER_API_TOKEN` /
+   `TF_VAR_power_api_token`) and deploy `harpy-iac` (no `apply` from this PR).
+3. Run the full `/pcoff confirm` + `/pccancel` + shutdown cycle with `DRY_RUN=1`.
+4. Only then remove `DRY_RUN=1` for the first real shutdown.
 
 Register the Telegram webhook with the Function URL and the same `secret_token`:
 
@@ -234,7 +290,7 @@ aws sqs receive-message \
 python -m venv .venv
 .venv/Scripts/python -m pip install -r requirements-dev.txt   # Windows
 .venv/bin/python -m pip install -r requirements-dev.txt       # Linux/macOS
-.venv/Scripts/python -m pytest                                # 146 tests, no network/AWS
+.venv/Scripts/python -m pytest                                # 308 tests, no network/AWS
 ```
 
 ## CI/CD

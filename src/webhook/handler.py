@@ -21,11 +21,22 @@ import os
 import time
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from typing import Any, Callable
 
 import boto3
 
+from power_store import (
+    PENDING_POWER_STATUSES,
+    POWER_STATUS_CANCELLED,
+    POWER_STATUS_COMPLETED,
+    POWER_STATUS_REQUESTED,
+    POWER_STATUS_SCHEDULED,
+    PowerStateStore,
+    canonical_uuid,
+    normalize_power_state,
+)
 from tuya_client import DEFAULT_TUYA_BASE_URL, TuyaClient
 from users_store import ALLOWED_USERS_CACHE_TTL_SECONDS, CachedParameter, UsersStore
 
@@ -33,18 +44,40 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.environ.get("LOG_LEVEL") or "INFO")
 
 SECRET_HEADER = "x-telegram-bot-api-secret-token"
+AUTHORIZATION_HEADER = "authorization"
 DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
 PAYLOAD_VERSION = 1
 CONTROL_PAYLOAD_VERSION = 1
+POWER_DELAY_PAYLOAD_VERSION = 1
+SWITCH_OFF_ACTION = "switch_off"
+POWER_OFF_TTL_SECONDS = 60
+DEFAULT_POWER_OFF_DELAY_SECONDS = 180
+MAX_POWER_OFF_DELAY_SECONDS = 900
+POWER_SCHEDULE_OFF_PATH = "/power/schedule-off"
+POWER_CANCEL_OFF_PATH = "/power/cancel-off"
 TELEGRAM_TIMEOUT_SECONDS = 5
 POWER_ON_MESSAGE = "Turning the PC on, please wait about 30 seconds."
-STOP_REQUESTED_MESSAGE = "Stop requested - I will interrupt the running task."
 STOP_ALL_REQUESTED_MESSAGE = "Stop requested for all running tasks."
-NOTHING_RUNNING_MESSAGE = "Nothing is running right now."
 STOP_ALL_REJECTED_MESSAGE = "Only the admin profile can stop all running tasks."
 STOP_USAGE_MESSAGE = "Usage: /stop [all] (or /cancel [all])"
 STOP_FAILED_MESSAGE = "Could not request stop right now. Please try again."
 STOP_COMMAND_NAMES = frozenset({"/stop", "/cancel"})
+POWER_COMMAND_NAMES = frozenset({"/pcoff", "/pccancel"})
+POWER_ADMIN_ONLY_MESSAGE = "Only the admin profile can control the PC power."
+POWER_USAGE_MESSAGE = "Usage: /pcoff [confirm] or /pccancel"
+PC_ALREADY_OFF_MESSAGE = "The PC is already offline (the Tuya outlet is off). Nothing was scheduled."
+PC_OFF_CONFIRM_MESSAGE = (
+    "To cut power to the PC, send /pcoff confirm. The PC will stop the stack and then "
+    "cut the Tuya outlet after a delay. Cancel anytime with /pccancel."
+)
+PC_OFF_SCHEDULED_MESSAGE = (
+    "PC shutdown request accepted. The PC will stop the stack and cut the outlet after "
+    "the delay. Send /pccancel to cancel."
+)
+PC_OFF_FAILED_MESSAGE = "Could not request the PC shutdown right now. Please try again."
+PC_CHECK_FAILED_MESSAGE = "Could not check the PC power state right now. Please try again."
+PC_CANCELLED_MESSAGE = "Power-off request cancelled."
+PC_CANCEL_FAILED_MESSAGE = "Could not cancel the power-off request right now. Please try again."
 MAX_ATTACHMENTS = 10
 IMAGE_MIME_PREFIX = "image/"
 MAX_REPLY_TEXT_CHARS = 800
@@ -57,6 +90,14 @@ class StopCommand:
     """Parsed ``/stop`` (or ``/cancel``) command."""
 
     scope: str
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class PowerCommand:
+    """Parsed ``/pcoff`` (request/confirm) or ``/pccancel`` command."""
+
+    action: str
     error: str | None = None
 
 
@@ -81,6 +122,11 @@ class Dependencies:
         queue_url: str,
         bot_token: str,
         control_queue_url: str | None = None,
+        power_state_store: PowerStateStore | None = None,
+        power_api_token_provider: Any | None = None,
+        power_delay_queue_url: str | None = None,
+        clock: Callable[[], float] = time.time,
+        uuid_factory: Callable[[], str] | None = None,
         telegram_api_base: str = DEFAULT_TELEGRAM_API_BASE,
         urlopen: Callable[..., Any] = urllib.request.urlopen,
     ) -> None:
@@ -90,6 +136,11 @@ class Dependencies:
         self.sqs_client = sqs_client
         self.queue_url = queue_url
         self.control_queue_url = control_queue_url
+        self.power_state_store = power_state_store
+        self.power_api_token_provider = power_api_token_provider
+        self.power_delay_queue_url = power_delay_queue_url
+        self.clock = clock
+        self.uuid_factory = uuid_factory or (lambda: str(uuid.uuid4()))
         self.bot_token = bot_token
         self.telegram_api_base = telegram_api_base
         self.urlopen = urlopen
@@ -123,6 +174,17 @@ def _build_dependencies() -> Dependencies:
         queue_url=os.environ["SQS_QUEUE_URL"],
         bot_token=os.environ["TELEGRAM_BOT_TOKEN"],
         control_queue_url=_optional_value(os.environ.get("SQS_CONTROL_QUEUE_URL")),
+        power_state_store=PowerStateStore(
+            ssm_client,
+            os.environ["POWER_STATE_PARAM"],
+        ),
+        power_api_token_provider=CachedParameter(
+            ssm_client,
+            os.environ["POWER_API_TOKEN_PARAM"],
+            ttl_seconds=ALLOWED_USERS_CACHE_TTL_SECONDS,
+            with_decryption=True,
+        ),
+        power_delay_queue_url=_optional_value(os.environ.get("SQS_POWER_DELAY_QUEUE_URL")),
         telegram_api_base=os.environ.get("TELEGRAM_API_BASE") or DEFAULT_TELEGRAM_API_BASE,
     )
 
@@ -141,6 +203,13 @@ def set_dependencies(dependencies: Dependencies | None) -> None:
 
 
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    path = _request_path(event)
+    if _is_power_path(path):
+        try:
+            return _handle_power_request(event, path)
+        except Exception as exc:  # noqa: BLE001 - power routes must not report success on failure
+            _log_failure("unhandled_power", exc)
+            return _json_response(500, {"ok": False})
     try:
         return _handle(event)
     except Exception as exc:  # noqa: BLE001 - never let an exception escape to Telegram
@@ -210,10 +279,24 @@ def _handle(event: dict[str, Any]) -> dict[str, Any]:
         return _json_response(200, {"ok": True})
 
     stop_command = _parse_stop_command(message.get("text"))
-    if stop_command is not None and deps.control_queue_url:
+    if stop_command is not None:
         _handle_stop_command(
             deps,
             stop_command,
+            profile=profile,
+            chat_id=chat_id,
+            chat_type=chat_type,
+            from_id=from_id,
+            message_id=message_id,
+            message_thread_id=message_thread_id,
+        )
+        return _json_response(200, {"ok": True})
+
+    power_command = _parse_power_command(message.get("text"))
+    if power_command is not None:
+        _handle_power_command(
+            deps,
+            power_command,
             profile=profile,
             chat_id=chat_id,
             chat_type=chat_type,
@@ -276,8 +359,10 @@ def _ensure_pc_awake(
         _log_failure("telegram_send_message", exc)
 
 
-def _parse_stop_command(raw_text: Any) -> StopCommand | None:
-    """Parse ``/stop`` / ``/cancel`` commands; return None for regular messages."""
+def _parse_slash_command(
+    raw_text: Any, names: frozenset[str]
+) -> tuple[str, bool, list[str]] | None:
+    """Parse a slash command; return ``(command, mention_missing, args)`` or None."""
     if not isinstance(raw_text, str):
         return None
     stripped = raw_text.lstrip()
@@ -288,16 +373,89 @@ def _parse_stop_command(raw_text: Any) -> StopCommand | None:
         return None
     token = parts[0]
     command, at_sign, mention = token.partition("@")
-    if command.lower() not in STOP_COMMAND_NAMES:
+    command = command.lower()
+    if command not in names:
         return None
-    if at_sign and not mention:
-        return StopCommand(scope="topic", error="invalid_mention")
-    args = parts[1:]
-    if not args:
-        return StopCommand(scope="topic")
-    if len(args) == 1 and args[0].lower() == "all":
+    return command, bool(at_sign and not mention), parts[1:]
+
+
+def _parse_stop_command(raw_text: Any) -> StopCommand | None:
+    """Parse ``/stop`` / ``/cancel`` commands; ``/stop`` and ``/stop all`` are aliases."""
+    parsed = _parse_slash_command(raw_text, STOP_COMMAND_NAMES)
+    if parsed is None:
+        return None
+    _command, mention_missing, args = parsed
+    if mention_missing:
+        return StopCommand(scope="all", error="invalid_mention")
+    if not args or (len(args) == 1 and args[0].lower() == "all"):
         return StopCommand(scope="all")
-    return StopCommand(scope="topic", error="invalid_arguments")
+    return StopCommand(scope="all", error="invalid_arguments")
+
+
+def _parse_power_command(raw_text: Any) -> PowerCommand | None:
+    """Parse ``/pcoff [confirm]`` and ``/pccancel`` commands."""
+    parsed = _parse_slash_command(raw_text, POWER_COMMAND_NAMES)
+    if parsed is None:
+        return None
+    command, mention_missing, args = parsed
+    default_action = "request" if command == "/pcoff" else "cancel"
+    if mention_missing:
+        return PowerCommand(action=default_action, error="invalid_mention")
+    if command == "/pccancel":
+        if not args:
+            return PowerCommand(action="cancel")
+        return PowerCommand(action="cancel", error="invalid_arguments")
+    if not args:
+        return PowerCommand(action="request")
+    if len(args) == 1 and args[0].lower() == "confirm":
+        return PowerCommand(action="confirm")
+    return PowerCommand(action="request", error="invalid_arguments")
+
+
+def _control_payload(
+    deps: Dependencies,
+    *,
+    action: str,
+    profile: str,
+    chat_id: int,
+    chat_type: str,
+    from_id: int,
+    message_id: int,
+    message_thread_id: int | None,
+    request_id: str | None = None,
+    requested_at: int | None = None,
+    ttl_seconds: int | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "v": CONTROL_PAYLOAD_VERSION,
+        "action": action,
+        "request_id": request_id or deps.uuid_factory(),
+        "requested_at": int(deps.clock()) if requested_at is None else requested_at,
+        "profile": profile,
+        "chat_id": chat_id,
+        "chat_type": chat_type,
+        "from_id": from_id,
+        "message_id": message_id,
+        "message_thread_id": message_thread_id,
+    }
+    if ttl_seconds is not None:
+        payload["ttl_seconds"] = ttl_seconds
+    return payload
+
+
+def _send_control_payload(deps: Dependencies, payload: dict[str, Any]) -> bool:
+    if not deps.control_queue_url:
+        logger.warning("control_queue_not_configured action=%s", payload["action"])
+        return False
+    try:
+        deps.sqs_client.send_message(
+            QueueUrl=deps.control_queue_url,
+            MessageBody=json.dumps(payload, ensure_ascii=False),
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001
+        _log_failure("sqs_send_control", exc)
+        return False
 
 
 def _handle_stop_command(
@@ -311,63 +469,269 @@ def _handle_stop_command(
     message_id: int,
     message_thread_id: int | None,
 ) -> None:
-    """Route a stop command to the control queue and acknowledge it in the topic."""
+    """Route a global stop to the control queue without any Tuya call."""
     if command.error is not None:
-        _try_send_stop_reply(deps, chat_id, STOP_USAGE_MESSAGE, message_thread_id)
+        _try_send_reply(deps, chat_id, STOP_USAGE_MESSAGE, message_thread_id)
         logger.info("stop_command outcome=rejected reason=%s", command.error)
         return
-    if command.scope == "all" and profile != "admin":
-        _try_send_stop_reply(deps, chat_id, STOP_ALL_REJECTED_MESSAGE, message_thread_id)
+    if profile != "admin":
+        _try_send_reply(deps, chat_id, STOP_ALL_REJECTED_MESSAGE, message_thread_id)
         logger.info("stop_command outcome=rejected reason=not_admin profile=%s", profile)
         return
 
-    switch_on = _read_switch_state(deps)
-    if switch_on is False:
-        _try_send_stop_reply(deps, chat_id, NOTHING_RUNNING_MESSAGE, message_thread_id)
-        logger.info("stop_command outcome=nothing_running reason=pc_off profile=%s", profile)
+    payload = _control_payload(
+        deps,
+        action="stop_all",
+        profile=profile,
+        chat_id=chat_id,
+        chat_type=chat_type,
+        from_id=from_id,
+        message_id=message_id,
+        message_thread_id=message_thread_id,
+    )
+    if not _send_control_payload(deps, payload):
+        _try_send_reply(deps, chat_id, STOP_FAILED_MESSAGE, message_thread_id)
+        return
+    logger.info("stop_command outcome=enqueued action=stop_all profile=%s", profile)
+    _try_send_reply(deps, chat_id, STOP_ALL_REQUESTED_MESSAGE, message_thread_id)
+
+
+def _handle_power_command(
+    deps: Dependencies,
+    command: PowerCommand,
+    *,
+    profile: str,
+    chat_id: int,
+    chat_type: str,
+    from_id: int,
+    message_id: int,
+    message_thread_id: int | None,
+) -> None:
+    if command.error is not None:
+        _try_send_reply(deps, chat_id, POWER_USAGE_MESSAGE, message_thread_id)
+        logger.info(
+            "power_command outcome=rejected reason=%s action=%s", command.error, command.action
+        )
+        return
+    if profile != "admin":
+        _try_send_reply(deps, chat_id, POWER_ADMIN_ONLY_MESSAGE, message_thread_id)
+        logger.info(
+            "power_command outcome=rejected reason=not_admin action=%s profile=%s",
+            command.action,
+            profile,
+        )
         return
 
-    payload = {
-        "v": CONTROL_PAYLOAD_VERSION,
-        "command": "stop",
-        "scope": command.scope,
+    context = {
         "profile": profile,
         "chat_id": chat_id,
         "chat_type": chat_type,
         "from_id": from_id,
         "message_id": message_id,
         "message_thread_id": message_thread_id,
-        "requested_at": int(time.time()),
     }
+    if command.action == "request":
+        _handle_pcoff_request(deps, **context)
+    elif command.action == "confirm":
+        _handle_pcoff_confirm(deps, **context)
+    else:
+        _handle_pccancel(deps, **context)
+
+
+def _handle_pcoff_request(
+    deps: Dependencies,
+    *,
+    profile: str,
+    chat_id: int,
+    chat_type: str,
+    from_id: int,
+    message_id: int,
+    message_thread_id: int | None,
+) -> None:
+    """``/pcoff`` without confirmation: read switch_1 and ask for explicit confirmation."""
     try:
-        deps.sqs_client.send_message(
-            QueueUrl=deps.control_queue_url,
-            MessageBody=json.dumps(payload, ensure_ascii=False),
-        )
-        logger.info(
-            "stop_command outcome=enqueued scope=%s profile=%s", command.scope, profile
-        )
-    except Exception as exc:  # noqa: BLE001
-        _log_failure("sqs_send_control", exc)
-        _try_send_stop_reply(deps, chat_id, STOP_FAILED_MESSAGE, message_thread_id)
-        return
-
-    ack_text = (
-        STOP_ALL_REQUESTED_MESSAGE if command.scope == "all" else STOP_REQUESTED_MESSAGE
-    )
-    _try_send_stop_reply(deps, chat_id, ack_text, message_thread_id)
-
-
-def _read_switch_state(deps: Dependencies) -> bool | None:
-    """Read-only Tuya switch check; None when the state cannot be determined."""
-    try:
-        return bool(deps.tuya.get_switch_state())
+        switch_on = bool(deps.tuya.get_switch_state())
     except Exception as exc:  # noqa: BLE001
         _log_failure("tuya", exc)
-        return None
+        _try_send_reply(deps, chat_id, PC_CHECK_FAILED_MESSAGE, message_thread_id)
+        logger.info("power_command outcome=failed reason=tuya_error action=pcoff")
+        return
+    if not switch_on:
+        _try_send_reply(deps, chat_id, PC_ALREADY_OFF_MESSAGE, message_thread_id)
+        logger.info("power_command outcome=already_off action=pcoff")
+        return
+    _try_send_reply(deps, chat_id, PC_OFF_CONFIRM_MESSAGE, message_thread_id)
+    logger.info("power_command outcome=confirmation_required action=pcoff")
 
 
-def _try_send_stop_reply(
+def _handle_pcoff_confirm(
+    deps: Dependencies,
+    *,
+    profile: str,
+    chat_id: int,
+    chat_type: str,
+    from_id: int,
+    message_id: int,
+    message_thread_id: int | None,
+) -> None:
+    """``/pcoff confirm``: persist status=requested and enqueue pc_off (no Tuya call)."""
+    if deps.power_state_store is None or not deps.control_queue_url:
+        _try_send_reply(deps, chat_id, PC_OFF_FAILED_MESSAGE, message_thread_id)
+        logger.warning("power_command outcome=failed reason=power_control_unavailable action=pc_off")
+        return
+    request_id = deps.uuid_factory()
+    now = int(deps.clock())
+    try:
+        state = deps.power_state_store.load()
+    except Exception as exc:  # noqa: BLE001
+        _log_failure("power_state_load", exc)
+        _try_send_reply(deps, chat_id, PC_OFF_FAILED_MESSAGE, message_thread_id)
+        logger.info("power_command outcome=failed reason=state_load action=pc_off")
+        return
+
+    superseded = list(state.get("superseded_request_ids") or [])
+    previous_id = state.get("active_request_id")
+    previous_status = state.get("status")
+    if (
+        isinstance(previous_id, str)
+        and previous_id
+        and previous_id != request_id
+        and previous_status in PENDING_POWER_STATUSES
+        and previous_id not in superseded
+    ):
+        superseded.append(previous_id)
+
+    new_state = {
+        "active_request_id": request_id,
+        "status": POWER_STATUS_REQUESTED,
+        "requested_at": now,
+        "cancelled_at": None,
+        "updated_at": now,
+        "superseded_request_ids": superseded,
+    }
+    try:
+        deps.power_state_store.save(new_state)
+    except Exception as exc:  # noqa: BLE001
+        _log_failure("power_state_save", exc)
+        _try_send_reply(deps, chat_id, PC_OFF_FAILED_MESSAGE, message_thread_id)
+        logger.info("power_command outcome=failed reason=state_save action=pc_off")
+        return
+
+    payload = _control_payload(
+        deps,
+        action="pc_off",
+        profile=profile,
+        chat_id=chat_id,
+        chat_type=chat_type,
+        from_id=from_id,
+        message_id=message_id,
+        message_thread_id=message_thread_id,
+        request_id=request_id,
+        requested_at=now,
+        ttl_seconds=POWER_OFF_TTL_SECONDS,
+    )
+    if not _send_control_payload(deps, payload):
+        cancelled_state = dict(new_state)
+        cancelled_state.update(
+            {
+                "status": POWER_STATUS_CANCELLED,
+                "cancelled_at": now,
+                "updated_at": now,
+            }
+        )
+        try:
+            deps.power_state_store.save(cancelled_state)
+        except Exception as exc:  # noqa: BLE001
+            _log_failure("power_state_save", exc)
+        _try_send_reply(deps, chat_id, PC_OFF_FAILED_MESSAGE, message_thread_id)
+        logger.info("power_command outcome=failed reason=enqueue action=pc_off")
+        return
+
+    logger.info("power_command outcome=enqueued action=pc_off profile=%s", profile)
+    _try_send_reply(deps, chat_id, PC_OFF_SCHEDULED_MESSAGE, message_thread_id)
+
+
+def _handle_pccancel(
+    deps: Dependencies,
+    *,
+    profile: str,
+    chat_id: int,
+    chat_type: str,
+    from_id: int,
+    message_id: int,
+    message_thread_id: int | None,
+) -> None:
+    """``/pccancel``: mark the active request cancelled and notify the worker."""
+    if deps.power_state_store is None or not deps.control_queue_url:
+        _try_send_reply(deps, chat_id, PC_CANCEL_FAILED_MESSAGE, message_thread_id)
+        logger.warning(
+            "power_command outcome=failed reason=power_control_unavailable action=pc_cancel"
+        )
+        return
+    try:
+        state = deps.power_state_store.load()
+    except Exception as exc:  # noqa: BLE001
+        _log_failure("power_state_load", exc)
+        _try_send_reply(deps, chat_id, PC_CANCEL_FAILED_MESSAGE, message_thread_id)
+        logger.info("power_command outcome=failed reason=state_load action=pc_cancel")
+        return
+
+    now = int(deps.clock())
+    active_id = state.get("active_request_id")
+    if not isinstance(active_id, str) or not active_id:
+        request_id = deps.uuid_factory()
+        new_state = {
+            "active_request_id": request_id,
+            "status": POWER_STATUS_CANCELLED,
+            "requested_at": None,
+            "cancelled_at": now,
+            "updated_at": now,
+            "superseded_request_ids": list(state.get("superseded_request_ids") or []),
+        }
+    else:
+        request_id = active_id
+        new_state = normalize_power_state(state)
+        cancelled_at = new_state.get("cancelled_at")
+        if not isinstance(cancelled_at, (int, float)) or isinstance(cancelled_at, bool):
+            cancelled_at = now
+        new_state.update(
+            {
+                "active_request_id": request_id,
+                "status": POWER_STATUS_CANCELLED,
+                "cancelled_at": int(cancelled_at),
+                "updated_at": now,
+            }
+        )
+    try:
+        deps.power_state_store.save(new_state)
+    except Exception as exc:  # noqa: BLE001
+        _log_failure("power_state_save", exc)
+        _try_send_reply(deps, chat_id, PC_CANCEL_FAILED_MESSAGE, message_thread_id)
+        logger.info("power_command outcome=failed reason=state_save action=pc_cancel")
+        return
+
+    payload = _control_payload(
+        deps,
+        action="pc_cancel",
+        profile=profile,
+        chat_id=chat_id,
+        chat_type=chat_type,
+        from_id=from_id,
+        message_id=message_id,
+        message_thread_id=message_thread_id,
+        request_id=request_id,
+        requested_at=now,
+    )
+    if not _send_control_payload(deps, payload):
+        _try_send_reply(deps, chat_id, PC_CANCEL_FAILED_MESSAGE, message_thread_id)
+        logger.info("power_command outcome=failed reason=enqueue action=pc_cancel")
+        return
+
+    logger.info("power_command outcome=enqueued action=pc_cancel profile=%s", profile)
+    _try_send_reply(deps, chat_id, PC_CANCELLED_MESSAGE, message_thread_id)
+
+
+def _try_send_reply(
     deps: Dependencies,
     chat_id: int,
     text: str,
@@ -375,9 +739,220 @@ def _try_send_stop_reply(
 ) -> None:
     try:
         _send_telegram_message(deps, chat_id, text, message_thread_id)
-        logger.info("stop_command_reply_sent")
+        logger.info("command_reply_sent")
     except Exception as exc:  # noqa: BLE001
         _log_failure("telegram_send_message", exc)
+
+
+# --- Authenticated power routes (Bearer token from /harpy-bot/power-api-token) ---
+
+
+def _handle_power_request(event: dict[str, Any], path: str) -> dict[str, Any]:
+    if _http_method(event) != "POST":
+        return _json_response(
+            405,
+            {"ok": False, "error": "method_not_allowed"},
+            headers={"Allow": "POST"},
+        )
+    deps = get_dependencies()
+    authorized, status = _authorize_power_request(deps, event)
+    if not authorized:
+        error = "power_api_unavailable" if status == 503 else "unauthorized"
+        return _json_response(status, {"ok": False, "error": error})
+    normalized_path = _normalize_path(path)
+    if normalized_path == POWER_SCHEDULE_OFF_PATH:
+        return _handle_power_schedule_off(deps, event)
+    if normalized_path == POWER_CANCEL_OFF_PATH:
+        return _handle_power_cancel_off(deps, event)
+    return _json_response(404, {"ok": False, "error": "not_found"})
+
+
+def _authorize_power_request(
+    deps: Dependencies, event: dict[str, Any]
+) -> tuple[bool, int]:
+    token = _bearer_token(event)
+    if not token or deps.power_api_token_provider is None:
+        logger.warning("power_api_auth_rejected")
+        return False, 401
+    try:
+        expected = deps.power_api_token_provider.get()
+    except Exception as exc:  # noqa: BLE001
+        _log_failure("load_power_api_token", exc)
+        return False, 503
+    if not isinstance(expected, str) or not expected:
+        logger.warning("power_api_token_misconfigured")
+        return False, 503
+    if not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
+        logger.warning("power_api_auth_rejected")
+        return False, 401
+    return True, 200
+
+
+def _handle_power_schedule_off(
+    deps: Dependencies, event: dict[str, Any]
+) -> dict[str, Any]:
+    body = _parse_json_object(event)
+    if body is None:
+        return _json_response(400, {"ok": False, "error": "invalid_json"})
+    request_id = canonical_uuid(body.get("request_id"))
+    if request_id is None:
+        return _json_response(400, {"ok": False, "error": "invalid_request_id"})
+    delay_seconds = body.get("delay_seconds", DEFAULT_POWER_OFF_DELAY_SECONDS)
+    if (
+        not _is_int(delay_seconds)
+        or delay_seconds < 1
+        or delay_seconds > MAX_POWER_OFF_DELAY_SECONDS
+    ):
+        return _json_response(400, {"ok": False, "error": "invalid_delay_seconds"})
+    if deps.power_state_store is None or not deps.power_delay_queue_url:
+        logger.error("power_schedule_off_failed reason=power_control_unavailable")
+        return _json_response(503, {"ok": False, "error": "power_control_unavailable"})
+    try:
+        state = deps.power_state_store.load()
+    except Exception as exc:  # noqa: BLE001
+        _log_failure("power_state_load", exc)
+        return _json_response(500, {"ok": False, "error": "state_unavailable"})
+
+    superseded = state.get("superseded_request_ids") or []
+    if request_id in superseded:
+        logger.info("power_schedule_off outcome=rejected reason=request_superseded")
+        return _json_response(409, {"ok": False, "error": "request_superseded"})
+    active_id = state.get("active_request_id")
+    status = state.get("status")
+    if not active_id:
+        if status == POWER_STATUS_CANCELLED:
+            logger.info("power_schedule_off outcome=rejected reason=request_cancelled")
+            return _json_response(409, {"ok": False, "error": "request_cancelled"})
+        logger.info("power_schedule_off outcome=rejected reason=no_active_request")
+        return _json_response(409, {"ok": False, "error": "no_active_request"})
+    if active_id != request_id:
+        logger.info("power_schedule_off outcome=rejected reason=request_mismatch")
+        return _json_response(409, {"ok": False, "error": "request_mismatch"})
+    if status == POWER_STATUS_CANCELLED:
+        logger.info("power_schedule_off outcome=rejected reason=request_cancelled")
+        return _json_response(409, {"ok": False, "error": "request_cancelled"})
+    if status == POWER_STATUS_COMPLETED:
+        logger.info("power_schedule_off outcome=rejected reason=request_completed")
+        return _json_response(409, {"ok": False, "error": "request_completed"})
+    if status == POWER_STATUS_SCHEDULED:
+        logger.info("power_schedule_off outcome=already_scheduled request_id=%s", request_id)
+        return _json_response(
+            200,
+            {
+                "ok": True,
+                "status": POWER_STATUS_SCHEDULED,
+                "request_id": request_id,
+                "already_scheduled": True,
+            },
+        )
+    if status not in (POWER_STATUS_REQUESTED, None):
+        logger.info("power_schedule_off outcome=rejected reason=invalid_state status=%s", status)
+        return _json_response(409, {"ok": False, "error": "invalid_state"})
+
+    now = int(deps.clock())
+    scheduled_state = normalize_power_state(state)
+    scheduled_state.update(
+        {
+            "active_request_id": request_id,
+            "status": POWER_STATUS_SCHEDULED,
+            "updated_at": now,
+        }
+    )
+    try:
+        deps.power_state_store.save(scheduled_state)
+    except Exception as exc:  # noqa: BLE001
+        _log_failure("power_state_save", exc)
+        return _json_response(500, {"ok": False, "error": "state_unavailable"})
+
+    delay_payload = {
+        "v": POWER_DELAY_PAYLOAD_VERSION,
+        "action": SWITCH_OFF_ACTION,
+        "request_id": request_id,
+        "delay_seconds": delay_seconds,
+        "scheduled_at": now + delay_seconds,
+    }
+    try:
+        deps.sqs_client.send_message(
+            QueueUrl=deps.power_delay_queue_url,
+            MessageBody=json.dumps(delay_payload, ensure_ascii=False),
+            DelaySeconds=delay_seconds,
+        )
+    except Exception as exc:  # noqa: BLE001
+        _log_failure("sqs_send_power_schedule", exc)
+        revert_state = dict(scheduled_state)
+        revert_state.update({"status": POWER_STATUS_REQUESTED, "updated_at": now})
+        try:
+            deps.power_state_store.save(revert_state)
+        except Exception as revert_exc:  # noqa: BLE001
+            _log_failure("power_state_save", revert_exc)
+        return _json_response(500, {"ok": False, "error": "enqueue_failed"})
+
+    logger.info(
+        "power_schedule_off outcome=scheduled request_id=%s delay_seconds=%s",
+        request_id,
+        delay_seconds,
+    )
+    return _json_response(
+        200,
+        {
+            "ok": True,
+            "status": POWER_STATUS_SCHEDULED,
+            "request_id": request_id,
+            "delay_seconds": delay_seconds,
+        },
+    )
+
+
+def _handle_power_cancel_off(
+    deps: Dependencies, event: dict[str, Any]
+) -> dict[str, Any]:
+    body = _parse_json_object(event)
+    if body is None:
+        return _json_response(400, {"ok": False, "error": "invalid_json"})
+    request_id = canonical_uuid(body.get("request_id"))
+    if request_id is None:
+        return _json_response(400, {"ok": False, "error": "invalid_request_id"})
+    if deps.power_state_store is None:
+        logger.error("power_cancel_off_failed reason=power_control_unavailable")
+        return _json_response(503, {"ok": False, "error": "power_control_unavailable"})
+    try:
+        state = deps.power_state_store.load()
+    except Exception as exc:  # noqa: BLE001
+        _log_failure("power_state_load", exc)
+        return _json_response(500, {"ok": False, "error": "state_unavailable"})
+
+    active_id = state.get("active_request_id")
+    status = state.get("status")
+    if not active_id or active_id != request_id:
+        logger.info("power_cancel_off outcome=rejected reason=request_mismatch")
+        return _json_response(409, {"ok": False, "error": "request_mismatch"})
+    if status == POWER_STATUS_COMPLETED:
+        logger.info("power_cancel_off outcome=rejected reason=request_completed")
+        return _json_response(409, {"ok": False, "error": "request_completed"})
+
+    now = int(deps.clock())
+    updated = normalize_power_state(state)
+    cancelled_at = updated.get("cancelled_at")
+    if not isinstance(cancelled_at, (int, float)) or isinstance(cancelled_at, bool):
+        cancelled_at = now
+    updated.update(
+        {
+            "status": POWER_STATUS_CANCELLED,
+            "cancelled_at": int(cancelled_at),
+            "updated_at": now,
+        }
+    )
+    try:
+        deps.power_state_store.save(updated)
+    except Exception as exc:  # noqa: BLE001
+        _log_failure("power_state_save", exc)
+        return _json_response(500, {"ok": False, "error": "state_unavailable"})
+
+    logger.info("power_cancel_off outcome=cancelled request_id=%s", request_id)
+    return _json_response(
+        200,
+        {"ok": True, "status": POWER_STATUS_CANCELLED, "request_id": request_id},
+    )
 
 
 def _send_telegram_message(
@@ -410,10 +985,18 @@ def _send_telegram_message(
         raise TelegramError("telegram_unexpected_status", status_code=status)
 
 
-def _json_response(status_code: int, payload: dict[str, Any]) -> dict[str, Any]:
+def _json_response(
+    status_code: int,
+    payload: dict[str, Any],
+    *,
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    response_headers = {"Content-Type": "application/json"}
+    if headers:
+        response_headers.update(headers)
     return {
         "statusCode": status_code,
-        "headers": {"Content-Type": "application/json"},
+        "headers": response_headers,
         "body": json.dumps(payload),
     }
 
@@ -440,7 +1023,41 @@ def _header(event: dict[str, Any], name: str) -> str | None:
     return None
 
 
-def _parse_update(event: dict[str, Any]) -> dict[str, Any] | None:
+def _request_path(event: dict[str, Any]) -> str:
+    raw_path = event.get("rawPath")
+    if isinstance(raw_path, str) and raw_path:
+        return raw_path
+    request_context = event.get("requestContext")
+    if isinstance(request_context, dict):
+        http = request_context.get("http")
+        if isinstance(http, dict) and isinstance(http.get("path"), str):
+            return http["path"]
+    return ""
+
+
+def _normalize_path(path: str) -> str:
+    stripped = path.split("?", 1)[0].rstrip("/")
+    return stripped or "/"
+
+
+def _is_power_path(path: str) -> bool:
+    normalized = _normalize_path(path)
+    return normalized == "/power" or normalized.startswith("/power/")
+
+
+def _bearer_token(event: dict[str, Any]) -> str | None:
+    """Extract only an ``Authorization: Bearer <token>`` credential."""
+    header = _header(event, AUTHORIZATION_HEADER)
+    if not isinstance(header, str):
+        return None
+    parts = header.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    token = parts[1].strip()
+    return token or None
+
+
+def _parse_json_object(event: dict[str, Any]) -> dict[str, Any] | None:
     raw_body = event.get("body")
     if not isinstance(raw_body, str) or not raw_body:
         return None
@@ -451,11 +1068,15 @@ def _parse_update(event: dict[str, Any]) -> dict[str, Any] | None:
             logger.warning("invalid_base64_body")
             return None
     try:
-        update = json.loads(raw_body)
+        data = json.loads(raw_body)
     except json.JSONDecodeError:
         logger.warning("invalid_json_body")
         return None
-    return update if isinstance(update, dict) else None
+    return data if isinstance(data, dict) else None
+
+
+def _parse_update(event: dict[str, Any]) -> dict[str, Any] | None:
+    return _parse_json_object(event)
 
 
 def _extract_from_id(message: dict[str, Any]) -> int | None:

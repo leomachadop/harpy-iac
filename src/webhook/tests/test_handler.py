@@ -1,3 +1,4 @@
+import uuid
 import json
 import logging
 import urllib.error
@@ -9,6 +10,8 @@ import tuya_client
 from helpers import (
     ALLOWED_USERS_PARAM,
     GROUP_PROFILES_PARAM,
+    POWER_API_TOKEN_PARAM,
+    POWER_STATE_PARAM,
     TEST_BOT_TOKEN,
     TEST_CONTROL_QUEUE_URL,
     TEST_QUEUE_URL,
@@ -837,14 +840,13 @@ def test_allowlist_changes_are_picked_up_after_ttl():
     assert len(harness.sqs.sent) == 3
 
 
-# --- Stop command (/stop, /cancel) ---
+# --- Stop command (/stop, /cancel) -> global stop_all ---
 
 
-def test_stop_command_enqueues_control_payload_and_acknowledges_in_topic():
+def test_stop_command_enqueues_stop_all_without_tuya_and_acknowledges():
     harness = make_deps(
         users={"111": "admin"},
         group_profiles={"-100999": "admin"},
-        switch_state=True,
     )
     update = make_update(
         chat_type="supergroup",
@@ -863,27 +865,27 @@ def test_stop_command_enqueues_control_payload_and_acknowledges_in_topic():
     sent = harness.sqs.sent[0]
     assert sent["QueueUrl"] == TEST_CONTROL_QUEUE_URL
     payload = json.loads(sent["MessageBody"])
+    request_id = payload["request_id"]
+    assert str(uuid.UUID(request_id)) == request_id
     assert payload == {
         "v": 1,
-        "command": "stop",
-        "scope": "topic",
+        "action": "stop_all",
+        "request_id": request_id,
+        "requested_at": 1_700_000_000,
         "profile": "admin",
         "chat_id": -100999,
         "chat_type": "supergroup",
         "from_id": 111,
         "message_id": 321,
         "message_thread_id": 77,
-        "requested_at": payload["requested_at"],
     }
-    assert isinstance(payload["requested_at"], int)
-    assert payload["requested_at"] > 0
     assert harness.tuya.ensure_calls == 0
-    assert harness.tuya.switch_calls == 1
+    assert harness.tuya.switch_calls == 0
     assert len(harness.urlopen.requests) == 1
     telegram_payload = json.loads(harness.urlopen.requests[0].data.decode("utf-8"))
     assert telegram_payload["chat_id"] == -100999
     assert telegram_payload["message_thread_id"] == 77
-    assert telegram_payload["text"] == handler.STOP_REQUESTED_MESSAGE
+    assert telegram_payload["text"] == handler.STOP_ALL_REQUESTED_MESSAGE
 
 
 @pytest.mark.parametrize(
@@ -898,11 +900,13 @@ def test_stop_command_mention_alias_and_case_are_recognized(text):
     assert response["statusCode"] == 200
     assert len(harness.sqs.sent) == 1
     assert harness.sqs.sent[0]["QueueUrl"] == TEST_CONTROL_QUEUE_URL
-    assert json.loads(harness.sqs.sent[0]["MessageBody"])["scope"] == "topic"
+    payload = json.loads(harness.sqs.sent[0]["MessageBody"])
+    assert payload["action"] == "stop_all"
     assert harness.tuya.ensure_calls == 0
+    assert harness.tuya.switch_calls == 0
 
 
-def test_stop_all_admin_uses_global_scope_and_acknowledges():
+def test_stop_all_is_alias_for_stop_all_action():
     harness = make_deps(users={"111": "admin"})
 
     response = invoke(
@@ -912,21 +916,20 @@ def test_stop_all_admin_uses_global_scope_and_acknowledges():
     assert response["statusCode"] == 200
     assert len(harness.sqs.sent) == 1
     payload = json.loads(harness.sqs.sent[0]["MessageBody"])
-    assert payload["scope"] == "all"
+    assert payload["action"] == "stop_all"
     assert payload["profile"] == "admin"
     telegram_payload = json.loads(harness.urlopen.requests[0].data.decode("utf-8"))
     assert telegram_payload["text"] == handler.STOP_ALL_REQUESTED_MESSAGE
     assert harness.tuya.ensure_calls == 0
-    assert harness.tuya.switch_calls == 1
+    assert harness.tuya.switch_calls == 0
 
 
-def test_stop_all_is_rejected_for_non_admin_profile(caplog):
+@pytest.mark.parametrize("text", ["/stop", "/stop all", "/cancel", "/cancel all"])
+def test_stop_commands_are_rejected_for_non_admin_profile(text, caplog):
     caplog.set_level(logging.DEBUG)
     harness = make_deps(users={"222": "guest"})
 
-    response = invoke(
-        harness, make_event(make_update(text="/stop all", from_id=222, chat_id=555))
-    )
+    response = invoke(harness, make_event(make_update(text=text, from_id=222, chat_id=555)))
 
     assert response["statusCode"] == 200
     assert harness.sqs.sent == []
@@ -951,31 +954,7 @@ def test_stop_invalid_arguments_replies_with_usage_without_enqueue():
     assert telegram_payload["text"] == handler.STOP_USAGE_MESSAGE
 
 
-def test_stop_when_pc_is_off_replies_nothing_running_without_enqueue():
-    harness = make_deps(users={"111": "admin"}, switch_state=False, already_on=False)
-    update = make_update(
-        chat_type="supergroup",
-        chat_id=-100999,
-        from_id=111,
-        text="/stop",
-        message_overrides={"message_thread_id": 88},
-    )
-
-    response = invoke(harness, make_event(update))
-
-    assert response["statusCode"] == 200
-    assert harness.sqs.sent == []
-    assert harness.tuya.ensure_calls == 0
-    assert harness.tuya.switch_calls == 1
-    assert len(harness.urlopen.requests) == 1
-    telegram_payload = json.loads(harness.urlopen.requests[0].data.decode("utf-8"))
-    assert telegram_payload["chat_id"] == -100999
-    assert telegram_payload["message_thread_id"] == 88
-    assert telegram_payload["text"] == handler.NOTHING_RUNNING_MESSAGE
-
-
-def test_stop_continues_when_tuya_state_read_fails(caplog):
-    caplog.set_level(logging.DEBUG)
+def test_stop_never_touches_tuya_even_when_switch_read_fails():
     harness = make_deps(
         users={"111": "admin"},
         switch_error=tuya_client.TuyaError("tuya_http_error", status_code=502),
@@ -985,14 +964,9 @@ def test_stop_continues_when_tuya_state_read_fails(caplog):
 
     assert response["statusCode"] == 200
     assert harness.tuya.ensure_calls == 0
+    assert harness.tuya.switch_calls == 0
     assert len(harness.sqs.sent) == 1
     assert harness.sqs.sent[0]["QueueUrl"] == TEST_CONTROL_QUEUE_URL
-    telegram_payload = json.loads(harness.urlopen.requests[0].data.decode("utf-8"))
-    assert telegram_payload["text"] == handler.STOP_REQUESTED_MESSAGE
-    assert "action=tuya" in caplog.text
-    assert "exception_type=TuyaError" in caplog.text
-    assert "status_code=502" in caplog.text
-    assert "tuya_http_error" not in caplog.text
 
 
 def test_stop_command_control_queue_failure_returns_200_and_replies_failure(caplog):
@@ -1007,6 +981,7 @@ def test_stop_command_control_queue_failure_returns_200_and_replies_failure(capl
     assert response["statusCode"] == 200
     assert harness.sqs.sent == []
     assert harness.tuya.ensure_calls == 0
+    assert harness.tuya.switch_calls == 0
     telegram_payload = json.loads(harness.urlopen.requests[0].data.decode("utf-8"))
     assert telegram_payload["text"] == handler.STOP_FAILED_MESSAGE
     assert "action=sqs_send_control" in caplog.text
@@ -1081,17 +1056,17 @@ def test_non_stop_slash_text_keeps_normal_enqueue(text):
     assert harness.tuya.ensure_calls == 1
 
 
-def test_stop_without_control_queue_url_keeps_legacy_enqueue():
-    harness = make_deps(users={"111": "admin"}, control_queue_url=None, already_on=True)
+def test_stop_without_control_queue_url_replies_failure_and_does_not_enqueue():
+    harness = make_deps(users={"111": "admin"}, control_queue_url=None)
 
     response = invoke(harness, make_event(make_update(text="/stop", from_id=111)))
 
     assert response["statusCode"] == 200
-    assert len(harness.sqs.sent) == 1
-    assert harness.sqs.sent[0]["QueueUrl"] == TEST_QUEUE_URL
-    assert json.loads(harness.sqs.sent[0]["MessageBody"])["text"] == "/stop"
-    assert harness.tuya.ensure_calls == 1
+    assert harness.sqs.sent == []
+    assert harness.tuya.ensure_calls == 0
     assert harness.tuya.switch_calls == 0
+    telegram_payload = json.loads(harness.urlopen.requests[0].data.decode("utf-8"))
+    assert telegram_payload["text"] == handler.STOP_FAILED_MESSAGE
 
 
 # --- Environment wiring ---
@@ -1109,6 +1084,8 @@ def test_build_dependencies_wires_environment_variables(monkeypatch):
     monkeypatch.setattr(handler.boto3, "client", lambda service: clients[service])
     monkeypatch.setenv("ALLOWED_USERS_PARAM", ALLOWED_USERS_PARAM)
     monkeypatch.setenv("WEBHOOK_SECRET_PARAM", WEBHOOK_SECRET_PARAM)
+    monkeypatch.setenv("POWER_STATE_PARAM", POWER_STATE_PARAM)
+    monkeypatch.setenv("POWER_API_TOKEN_PARAM", POWER_API_TOKEN_PARAM)
     monkeypatch.setenv("TUYA_CLIENT_ID", "client-id")
     monkeypatch.setenv("TUYA_CLIENT_SECRET", "client-secret")
     monkeypatch.setenv("TUYA_DEVICE_ID", "device-id")
@@ -1151,6 +1128,8 @@ def test_build_dependencies_ignores_empty_or_invalid_partner_chat_id(
     monkeypatch.setattr(handler.boto3, "client", lambda service: clients[service])
     monkeypatch.setenv("ALLOWED_USERS_PARAM", ALLOWED_USERS_PARAM)
     monkeypatch.setenv("WEBHOOK_SECRET_PARAM", WEBHOOK_SECRET_PARAM)
+    monkeypatch.setenv("POWER_STATE_PARAM", POWER_STATE_PARAM)
+    monkeypatch.setenv("POWER_API_TOKEN_PARAM", POWER_API_TOKEN_PARAM)
     monkeypatch.setenv("TUYA_CLIENT_ID", "client-id")
     monkeypatch.setenv("TUYA_CLIENT_SECRET", "client-secret")
     monkeypatch.setenv("TUYA_DEVICE_ID", "device-id")
@@ -1181,6 +1160,8 @@ def test_build_dependencies_wires_group_profiles_parameter(monkeypatch):
     monkeypatch.setenv("ALLOWED_USERS_PARAM", ALLOWED_USERS_PARAM)
     monkeypatch.setenv("GROUP_PROFILES_PARAM", GROUP_PROFILES_PARAM)
     monkeypatch.setenv("WEBHOOK_SECRET_PARAM", WEBHOOK_SECRET_PARAM)
+    monkeypatch.setenv("POWER_STATE_PARAM", POWER_STATE_PARAM)
+    monkeypatch.setenv("POWER_API_TOKEN_PARAM", POWER_API_TOKEN_PARAM)
     monkeypatch.setenv("TUYA_CLIENT_ID", "client-id")
     monkeypatch.setenv("TUYA_CLIENT_SECRET", "client-secret")
     monkeypatch.setenv("TUYA_DEVICE_ID", "device-id")
@@ -1210,6 +1191,8 @@ def test_build_dependencies_without_group_profiles_env_disables_mapping(monkeypa
     monkeypatch.setenv("ALLOWED_USERS_PARAM", ALLOWED_USERS_PARAM)
     monkeypatch.delenv("GROUP_PROFILES_PARAM", raising=False)
     monkeypatch.setenv("WEBHOOK_SECRET_PARAM", WEBHOOK_SECRET_PARAM)
+    monkeypatch.setenv("POWER_STATE_PARAM", POWER_STATE_PARAM)
+    monkeypatch.setenv("POWER_API_TOKEN_PARAM", POWER_API_TOKEN_PARAM)
     monkeypatch.setenv("TUYA_CLIENT_ID", "client-id")
     monkeypatch.setenv("TUYA_CLIENT_SECRET", "client-secret")
     monkeypatch.setenv("TUYA_DEVICE_ID", "device-id")
@@ -1237,6 +1220,8 @@ def test_build_dependencies_wires_control_queue_url(monkeypatch):
     monkeypatch.setattr(handler.boto3, "client", lambda service: clients[service])
     monkeypatch.setenv("ALLOWED_USERS_PARAM", ALLOWED_USERS_PARAM)
     monkeypatch.setenv("WEBHOOK_SECRET_PARAM", WEBHOOK_SECRET_PARAM)
+    monkeypatch.setenv("POWER_STATE_PARAM", POWER_STATE_PARAM)
+    monkeypatch.setenv("POWER_API_TOKEN_PARAM", POWER_API_TOKEN_PARAM)
     monkeypatch.setenv("TUYA_CLIENT_ID", "client-id")
     monkeypatch.setenv("TUYA_CLIENT_SECRET", "client-secret")
     monkeypatch.setenv("TUYA_DEVICE_ID", "device-id")
