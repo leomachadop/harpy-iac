@@ -102,7 +102,7 @@ variable "power_api_token" {
   sensitive   = true
 
   validation {
-    condition     = length(var.power_api_token) >= 16
-    error_message = "power_api_token must be at least 16 characters."
+    condition     = var.power_api_token == "" || length(var.power_api_token) >= 16
+    error_message = "power_api_token must be empty (not configured yet) or at least 16 characters."
   }
 }
