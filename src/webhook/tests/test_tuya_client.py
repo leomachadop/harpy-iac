@@ -374,6 +374,36 @@ def test_turn_on_result_false_raises_tuya_error():
         client.turn_on()
 
 
+def test_turn_off_posts_signed_switch_false_command():
+    urlopen = FakeUrlOpen([token_ok("access-token-1"), command_ok(True)])
+    client, _ = make_client(urlopen)
+
+    client.turn_off()
+
+    request = urlopen.requests[1]
+    commands_path = f"/v1.0/devices/{DEVICE_ID}/commands"
+    body_str = request.data.decode("utf-8")
+
+    assert request.full_url == f"https://openapi.tuyaus.com{commands_path}"
+    assert request.get_method() == "POST"
+    assert body_str == '{"commands": [{"code": "switch_1", "value": false}]}'
+    assert get_header(request, "access_token") == "access-token-1"
+    assert get_header(request, "sign") == expected_sign(
+        access_token="access-token-1",
+        method="POST",
+        path=commands_path,
+        body_str=body_str,
+    )
+
+
+def test_turn_off_result_false_raises_tuya_error():
+    urlopen = FakeUrlOpen([token_ok(), command_ok(False)])
+    client, _ = make_client(urlopen)
+
+    with pytest.raises(tuya_client.TuyaError):
+        client.turn_off()
+
+
 def test_custom_base_url_is_normalized():
     urlopen = FakeUrlOpen([token_ok(), status_ok(True)])
     client, _ = make_client(urlopen, base_url="https://openapi.tuyaeu.com/")

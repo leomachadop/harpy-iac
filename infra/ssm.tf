@@ -35,3 +35,34 @@ resource "aws_ssm_parameter" "group_profiles" {
     ignore_changes = [value]
   }
 }
+
+# Bearer token validated (constant-time) by the /power/schedule-off and
+# /power/cancel-off routes. The value is never committed; rotate directly in
+# SSM (ignore_changes) and update HARPY_POWER_API_TOKEN on the host watcher.
+resource "aws_ssm_parameter" "power_api_token" {
+  name        = "/${var.project_name}/power-api-token"
+  description = "Bearer token for the authenticated /power/* routes (compared with hmac.compare_digest)"
+  type        = "SecureString"
+  tier        = "Standard"
+  value       = var.power_api_token
+
+  lifecycle {
+    ignore_changes = [value]
+  }
+}
+
+# Power control state JSON shared by the webhook Lambda, the power routes and
+# the delayed power-cut consumer Lambda:
+# active_request_id, status (requested|scheduled|cancelled|completed),
+# requested_at, cancelled_at, updated_at.
+resource "aws_ssm_parameter" "power_state" {
+  name        = "/${var.project_name}/power-state"
+  description = "HarpyBot power control state JSON (updated outside Terraform; ignore_changes)"
+  type        = "String"
+  tier        = "Standard"
+  value       = "{}"
+
+  lifecycle {
+    ignore_changes = [value]
+  }
+}

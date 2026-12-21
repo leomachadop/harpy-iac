@@ -75,7 +75,14 @@ class TuyaClient:
 
     def turn_on(self) -> None:
         """Turn the device's switch_1 on."""
-        body = {"commands": [{"code": SWITCH_CODE, "value": True}]}
+        self._set_switch(True)
+
+    def turn_off(self) -> None:
+        """Turn the device's switch_1 off (delayed power cut)."""
+        self._set_switch(False)
+
+    def _set_switch(self, value: bool) -> None:
+        body = {"commands": [{"code": SWITCH_CODE, "value": value}]}
         result = self._request("POST", f"/v1.0/devices/{self.device_id}/commands", body=body)
         if result is not True:
             raise TuyaError("tuya_command_rejected")

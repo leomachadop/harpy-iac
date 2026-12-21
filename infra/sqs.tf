@@ -17,3 +17,14 @@ resource "aws_sqs_queue" "control_queue" {
   receive_wait_time_seconds  = 20 # long polling for the local agent listener
   visibility_timeout_seconds = 30
 }
+
+# Dedicated delayed queue for the Tuya switch_1=false command scheduled by
+# POST /power/schedule-off. Never reuse harpy-bot-control-queue for delayed
+# work: the power consumer Lambda verifies the stored state right before
+# turning the outlet off and aborts when the request was cancelled/superseded.
+resource "aws_sqs_queue" "power_delay_queue" {
+  name                       = "${var.project_name}-power-delay-queue"
+  sqs_managed_sse_enabled    = true
+  message_retention_seconds  = 1800 # must exceed the maximum 900s DelaySeconds
+  visibility_timeout_seconds = 30
+}

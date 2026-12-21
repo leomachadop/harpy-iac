@@ -4,20 +4,28 @@ from __future__ import annotations
 
 import base64
 import json
+import uuid
 from dataclasses import dataclass
 from typing import Any
 
 import handler
+import power_store
 import users_store
 
 ALLOWED_USERS_PARAM = "/harpy-bot/allowed-users"
 GROUP_PROFILES_PARAM = "/harpy-bot/group-profiles"
 WEBHOOK_SECRET_PARAM = "/harpy-bot/telegram-webhook-secret"
+POWER_STATE_PARAM = "/harpy-bot/power-state"
+POWER_API_TOKEN_PARAM = "/harpy-bot/power-api-token"
 TEST_WEBHOOK_SECRET = "expected-webhook-secret"
+TEST_POWER_API_TOKEN = "expected-power-api-token-0123456789"
 TEST_BOT_TOKEN = "123456:TEST-BOT-TOKEN"
 TEST_QUEUE_URL = "https://sqs.sa-east-1.amazonaws.com/123456789012/harpy-bot-queue"
 TEST_CONTROL_QUEUE_URL = (
     "https://sqs.sa-east-1.amazonaws.com/123456789012/harpy-bot-control-queue"
+)
+TEST_POWER_DELAY_QUEUE_URL = (
+    "https://sqs.sa-east-1.amazonaws.com/123456789012/harpy-bot-power-delay-queue"
 )
 DEFAULT_USERS = {"111": "admin", "222": "guest"}
 DEFAULT_GROUP_PROFILES: dict[str, str] = {}
@@ -28,16 +36,41 @@ class FakeSsmClient:
         self,
         parameters: dict[str, str] | None = None,
         failures: dict[str, BaseException] | None = None,
+        write_failure: BaseException | None = None,
     ) -> None:
         self.parameters = dict(parameters or {})
         self.failures = dict(failures or {})
+        self.write_failure = write_failure
         self.calls: list[dict[str, Any]] = []
+        self.put_calls: list[dict[str, Any]] = []
 
     def get_parameter(self, *, Name: str, WithDecryption: bool = False) -> dict[str, Any]:
         self.calls.append({"Name": Name, "WithDecryption": WithDecryption})
         if Name in self.failures:
             raise self.failures[Name]
+        if Name not in self.parameters:
+            raise FakeAwsClientError("ParameterNotFound", 400)
         return {"Parameter": {"Name": Name, "Value": self.parameters[Name]}}
+
+    def put_parameter(
+        self,
+        *,
+        Name: str,
+        Value: str,
+        Type: str = "String",
+        Overwrite: bool = False,
+    ) -> dict[str, Any]:
+        self.put_calls.append(
+            {"Name": Name, "Value": Value, "Type": Type, "Overwrite": Overwrite}
+        )
+        if self.write_failure is not None:
+            raise self.write_failure
+        self.parameters[Name] = Value
+        return {"Version": len(self.put_calls)}
+
+    def state(self) -> dict[str, Any]:
+        raw = self.parameters.get(POWER_STATE_PARAM, "{}")
+        return json.loads(raw)
 
 
 class FakeSqsClient:
@@ -141,10 +174,24 @@ class Harness:
     urlopen: FakeUrlOpen
     clock: FakeClock
     bot_token: str
+    uuids: list[str]
 
     def use(self) -> "Harness":
         handler.set_dependencies(self.deps)
         return self
+
+
+def make_uuid_factory():
+    counter = {"value": 0}
+    generated: list[str] = []
+
+    def factory() -> str:
+        counter["value"] += 1
+        value = str(uuid.UUID(int=counter["value"]))
+        generated.append(value)
+        return value
+
+    return factory, generated
 
 
 def make_deps(
@@ -155,6 +202,10 @@ def make_deps(
     group_profiles_raw: str | None = None,
     partner_chat_id: int | None = None,
     webhook_secret: str | None = TEST_WEBHOOK_SECRET,
+    power_api_token: str | None = TEST_POWER_API_TOKEN,
+    power_state: dict[str, Any] | str | None = None,
+    power_delay_queue_url: str | None = TEST_POWER_DELAY_QUEUE_URL,
+    power_write_failure: BaseException | None = None,
     already_on: bool = False,
     tuya_error: BaseException | None = None,
     switch_state: bool = True,
@@ -180,8 +231,18 @@ def make_deps(
         )
     if webhook_secret is not None:
         parameters[WEBHOOK_SECRET_PARAM] = webhook_secret
+    if power_api_token is not None:
+        parameters[POWER_API_TOKEN_PARAM] = power_api_token
+    if isinstance(power_state, str):
+        parameters[POWER_STATE_PARAM] = power_state
+    elif power_state is not None:
+        parameters[POWER_STATE_PARAM] = json.dumps(power_state)
+    else:
+        parameters[POWER_STATE_PARAM] = "{}"
 
-    ssm = FakeSsmClient(parameters, failures=ssm_failures)
+    ssm = FakeSsmClient(
+        parameters, failures=ssm_failures, write_failure=power_write_failure
+    )
     sqs = FakeSqsClient()
     sqs.error = sqs_error
     tuya = FakeTuya(
@@ -191,6 +252,7 @@ def make_deps(
         switch_error=switch_error,
     )
     urlopen = urlopen if urlopen is not None else FakeUrlOpen([FakeResponse(200, b'{"ok": true}')])
+    uuid_factory, uuids = make_uuid_factory()
 
     deps = handler.Dependencies(
         users_store=users_store.UsersStore(
@@ -212,6 +274,19 @@ def make_deps(
         queue_url=TEST_QUEUE_URL,
         bot_token=bot_token,
         control_queue_url=control_queue_url,
+        power_state_store=power_store.PowerStateStore(
+            ssm, POWER_STATE_PARAM, clock=clock
+        ),
+        power_api_token_provider=users_store.CachedParameter(
+            ssm,
+            POWER_API_TOKEN_PARAM,
+            ttl_seconds=users_store.ALLOWED_USERS_CACHE_TTL_SECONDS,
+            with_decryption=True,
+            clock=clock,
+        ),
+        power_delay_queue_url=power_delay_queue_url,
+        clock=clock,
+        uuid_factory=uuid_factory,
         telegram_api_base="https://api.telegram.org",
         urlopen=urlopen,
     )
@@ -223,6 +298,7 @@ def make_deps(
         urlopen=urlopen,
         clock=clock,
         bot_token=bot_token,
+        uuids=uuids,
     )
 
 
@@ -284,3 +360,31 @@ def get_header(request: Any, name: str) -> str | None:
         if key.lower() == name.lower():
             return value
     return None
+
+
+def make_power_event(
+    path: str,
+    payload: Any = None,
+    *,
+    token: str | None = TEST_POWER_API_TOKEN,
+    headers: dict[str, str] | None = None,
+    method: str = "POST",
+    raw_body: str | None = None,
+) -> dict[str, Any]:
+    if headers is None:
+        headers = {}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+    if raw_body is None:
+        raw_body = json.dumps({} if payload is None else payload)
+    return {
+        "version": "2.0",
+        "routeKey": "$default",
+        "rawPath": path,
+        "requestContext": {
+            "http": {"method": method, "path": path, "sourceIp": "127.0.0.1"}
+        },
+        "headers": headers,
+        "body": raw_body,
+        "isBase64Encoded": False,
+    }

@@ -27,4 +27,9 @@ partner_chat_id = ""
 # Example: group_profiles_json = "{\"-1001234567890\": \"admin\"}"
 group_profiles_json = "{}"
 
+# Bearer token for POST /power/schedule-off and POST /power/cancel-off
+# (stored as /harpy-bot/power-api-token SecureString; never commit the real
+# value). Use the same value as HARPY_POWER_API_TOKEN on the host watcher.
+power_api_token = "<random-power-api-token-at-least-24-chars>"
+
 log_retention_days = 7
