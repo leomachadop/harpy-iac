@@ -4,17 +4,32 @@ on:
   pull_request:
     branches:
       - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      plan_only:
+        description: "Run plan only, without apply"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# Serialize every run so a PR plan never overlaps a main apply, and never cancel
+# an in-progress apply (cancelling could leave a stale S3 lock or partial state).
+concurrency:
+  group: terraform-aws
+  cancel-in-progress: false
+
 env:
   TF_IN_AUTOMATION: "true"
   TF_INPUT: "false"
-  AWS_REGION: ${{ vars.AWS_REGION }}
+  AWS_REGION: ${{ vars.AWS_REGION || 'sa-east-1' }}
   AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
   AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-  TF_VAR_aws_region: ${{ vars.AWS_REGION }}
+  TF_VAR_aws_region: ${{ vars.AWS_REGION || 'sa-east-1' }}
   TF_VAR_tuya_base_url: ${{ vars.TUYA_BASE_URL }}
   TF_VAR_telegram_bot_token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
   TF_VAR_telegram_webhook_secret: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
@@ -24,6 +39,9 @@ env:
   TF_VAR_allowed_users_json: ${{ secrets.ALLOWED_USERS_JSON }}
   TF_VAR_partner_chat_id: ${{ secrets.PARTNER_CHAT_ID }}
   TF_VAR_power_api_token: ${{ secrets.POWER_API_TOKEN }}
+  # TF_VAR_group_profiles_json is intentionally not set: group_profiles_json
+  # defaults to "{}" and the SSM parameter ignores value changes, while an empty
+  # GitHub secret would fail the JSON object validation.
 
 jobs:
   pytest:
@@ -31,12 +49,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Setup Python 3.13
-        uses: actions/setup-python@v5
+      - name: Setup Python 3.15
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.13"
+          python-version: "3.15"
 
       - name: Install test dependencies
         run: |
@@ -49,15 +67,18 @@ jobs:
   terraform:
     name: Terraform
     runs-on: ubuntu-latest
+    needs: pytest
     defaults:
       run:
         working-directory: infra
+    env:
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
+        uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: "1.17.3"
           terraform_wrapper: false
@@ -65,11 +86,80 @@ jobs:
       - name: Terraform fmt
         run: terraform fmt -check -recursive
 
-      - name: Terraform init
-        run: terraform init -input=false -no-color
+      - name: Check remote state configuration
+        id: backend
+        run: |
+          if [ -n "${TF_STATE_BUCKET}" ]; then
+            echo "use_s3=true" >> "$GITHUB_OUTPUT"
+          elif [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            echo "use_s3=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=Remote state not configured::Repository variable TF_STATE_BUCKET is not set; validating without the S3 backend and skipping terraform plan."
+          else
+            echo "::error title=Remote state not configured::Repository variable TF_STATE_BUCKET is not set. Create the S3 state bucket, migrate the state and set TF_STATE_BUCKET before running apply."
+            exit 1
+          fi
+
+      - name: Terraform init (S3 remote state)
+        if: steps.backend.outputs.use_s3 == 'true'
+        run: |
+          terraform init -input=false -no-color -reconfigure \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="region=${AWS_REGION}"
+
+      - name: Terraform init (no backend, validation only)
+        if: steps.backend.outputs.use_s3 != 'true'
+        run: terraform init -input=false -no-color -backend=false
 
       - name: Terraform validate
         run: terraform validate -no-color
 
-      - name: Terraform plan
+      - name: Terraform plan (pull request)
+        if: github.event_name == 'pull_request' && steps.backend.outputs.use_s3 == 'true'
         run: terraform plan -input=false -no-color -lock=false
+
+      - name: Require main for manual runs
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error title=Manual runs must target main::Run this workflow from the main branch; apply never runs from other branches."
+          exit 1
+
+      - name: Terraform plan (saved)
+        if: github.event_name != 'pull_request'
+        run: terraform plan -input=false -no-color -out=tfplan
+
+      - name: Terraform apply
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.plan_only))
+        run: terraform apply -input=false -no-color -auto-approve tfplan
+
+      - name: Post-apply health check
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.plan_only))
+        run: |
+          set -euo pipefail
+          URL="$(terraform output -raw lambda_function_url)"
+
+          probe() {
+            local method="$1" expected="$2" code=""
+            for attempt in 1 2 3 4 5; do
+              if [ "$method" = "GET" ]; then
+                code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$URL" || true)"
+              else
+                code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 -X POST "$URL" \
+                  -H 'Content-Type: application/json' -d '{}' || true)"
+              fi
+              if [ "$code" = "$expected" ]; then
+                echo "${method} Function URL -> ${code} (expected ${expected})"
+                return 0
+              fi
+              echo "${method} Function URL -> ${code:-no response} (expected ${expected}), attempt ${attempt}/5"
+              sleep 5
+            done
+            echo "::error title=Health check failed::${method} Function URL returned ${code:-no response}, expected ${expected}."
+            return 1
+          }
+
+          probe GET 200
+          probe POST 403
+
+      - name: Remove saved plan
+        if: always() && github.event_name != 'pull_request'
+        run: rm -f tfplan

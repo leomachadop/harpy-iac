@@ -66,7 +66,7 @@ src/webhook/
   power_store.py                  # /harpy-bot/power-state JSON helpers (SSM)
   power_consumer.py               # delayed switch_1=false consumer Lambda
   tests/                          # unit tests (pytest) with fakes, no network/AWS
-.github/workflows/terraform.yml   # CI: fmt, validate, pytest and plan on PRs to main
+.github/workflows/terraform.yml   # CI/CD: pytest, fmt, validate, plan on PRs; plan + apply on push to main / workflow_dispatch
 ```
 
 ## Business rules (summary)
@@ -198,10 +198,11 @@ aws ssm put-parameter \
 
 | Type | Name | Purpose |
 |---|---|---|
-| Variable | `AWS_REGION` | AWS region (default `sa-east-1`). |
+| Variable | `AWS_REGION` | AWS region (default `sa-east-1`); also the S3 state bucket region. |
 | Variable | `TUYA_BASE_URL` | Tuya Western America endpoint (`https://openapi.tuyaus.com`). |
-| Secret | `AWS_ACCESS_KEY_ID` | AWS credential for `terraform plan` in CI. |
-| Secret | `AWS_SECRET_ACCESS_KEY` | AWS credential for `terraform plan` in CI. |
+| Variable | `TF_STATE_BUCKET` | Private S3 bucket that stores the Terraform state. |
+| Secret | `AWS_ACCESS_KEY_ID` | AWS credential for `terraform plan`/`apply` in CI (needs access to the state bucket). |
+| Secret | `AWS_SECRET_ACCESS_KEY` | AWS credential for `terraform plan`/`apply` in CI (needs access to the state bucket). |
 | Secret | `TELEGRAM_BOT_TOKEN` | Bot token (BotFather). |
 | Secret | `TELEGRAM_WEBHOOK_SECRET` | `setWebhook` `secret_token`, validated in the header. |
 | Secret | `TUYA_CLIENT_ID` | Tuya IoT project Access ID. |
@@ -225,7 +226,7 @@ gh secret set PARTNER_CHAT_ID --repo <owner>/<repo>
 
 ## Deploy
 
-Prerequisites: Terraform ≥ 1.9, AWS credentials allowed to create Lambda, Function URL,
+Prerequisites: Terraform ≥ 1.10, AWS credentials allowed to create Lambda, Function URL,
 SQS, SSM, IAM and CloudWatch Logs, a Tuya project (Western America) and a Telegram bot.
 
 ```bash
@@ -240,7 +241,7 @@ export TF_VAR_power_api_token="<random-power-api-token-24+-chars>"  # openssl ra
 export TF_VAR_partner_chat_id="<partner-telegram-chat-id>"
 # Optional (defaults): TF_VAR_aws_region=sa-east-1, TF_VAR_tuya_base_url=https://openapi.tuyaus.com
 
-terraform -chdir=infra init
+terraform -chdir=infra init -backend-config="bucket=${TF_STATE_BUCKET}" -backend-config="region=sa-east-1"
 terraform -chdir=infra validate
 terraform -chdir=infra plan
 terraform -chdir=infra apply
@@ -291,21 +292,76 @@ aws sqs receive-message \
   --wait-time-seconds 10 --max-number-of-messages 1 --region sa-east-1
 ```
 
+### Remote state (one-time bootstrap)
+
+The Terraform state lives in a private S3 bucket so GitHub Actions can plan and apply
+against the real infrastructure. `infra/main.tf` declares a partial `backend "s3"`
+(`key = "harpy-iac/terraform.tfstate"`, `encrypt = true`, `use_lockfile = true`); the
+bucket name and region are passed at `init` time and never committed.
+
+Do this once, from the machine that holds the current local `infra/terraform.tfstate`:
+
+```bash
+export AWS_REGION=sa-east-1
+export TF_STATE_BUCKET="<unique-private-bucket-name>"   # e.g. harpy-iac-tfstate-<account-id>
+
+# 1. Create a private bucket (skip if it already exists)
+aws s3api create-bucket --bucket "${TF_STATE_BUCKET}" --region "${AWS_REGION}" \
+  --create-bucket-configuration LocationConstraint="${AWS_REGION}"
+aws s3api put-public-access-block --bucket "${TF_STATE_BUCKET}" \
+  --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+aws s3api put-bucket-versioning --bucket "${TF_STATE_BUCKET}" \
+  --versioning-configuration Status=Enabled
+aws s3api put-bucket-encryption --bucket "${TF_STATE_BUCKET}" \
+  --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+
+# 2. Back up the local state, then migrate it to S3 (answer "yes" to the copy prompt)
+cp infra/terraform.tfstate "../harpy-iac-terraform.tfstate.backup-$(date +%Y%m%d%H%M%S)"
+terraform -chdir=infra init -migrate-state \
+  -backend-config="bucket=${TF_STATE_BUCKET}" \
+  -backend-config="region=${AWS_REGION}"
+
+# 3. Confirm the remote state matches the infrastructure
+terraform -chdir=infra plan      # expected: No changes.
+```
+
+Then add the repository Variable `TF_STATE_BUCKET` in GitHub and make sure the IAM user
+used by the GitHub Secrets can read/write the bucket (`s3:ListBucket`, `s3:GetObject`,
+`s3:PutObject`, `s3:DeleteObject`). Local commands afterwards use the same backend:
+
+```bash
+terraform -chdir=infra init -reconfigure \
+  -backend-config="bucket=${TF_STATE_BUCKET}" -backend-config="region=${AWS_REGION}"
+```
+
+> Merge to `main` only **after** the migration; otherwise the first automated apply would
+> start from an empty state and try to recreate existing resources.
+
 ## Local tests
 
 ```bash
 python -m venv .venv
 .venv/Scripts/python -m pip install -r requirements-dev.txt   # Windows
 .venv/bin/python -m pip install -r requirements-dev.txt       # Linux/macOS
-.venv/Scripts/python -m pytest                                # 308 tests, no network/AWS
+.venv/Scripts/python -m pytest                                # 695 tests, no network/AWS
 ```
 
 ## CI/CD
 
-The workflow [`.github/workflows/terraform.yml`](.github/workflows/terraform.yml) runs on
-PRs to `main`: `pytest` (Python 3.13), `terraform fmt -check -recursive`,
-`terraform init`, `terraform validate` and `terraform plan`, using the Variables/Secrets
-listed above.
+The workflow [`.github/workflows/terraform.yml`](.github/workflows/terraform.yml) uses the
+Variables/Secrets listed above and runs:
+
+- **PR to `main`:** `pytest` (Python 3.15), `terraform fmt -check -recursive`,
+  `terraform init` (S3 backend), `terraform validate` and a read-only `terraform plan`
+  against the real remote state. PRs never apply.
+- **Merge/push to `main`:** the same checks, then `terraform plan -out=tfplan`,
+  `terraform apply -auto-approve tfplan` and a post-apply health check (`GET` Function URL
+  → `200`, `POST` without secret → `403`).
+- **Manual run (`workflow_dispatch`):** same as a push to `main`, or plan only when the
+  `plan_only` input is enabled.
+
+Runs are serialized (`concurrency: terraform-aws`, `cancel-in-progress: false`). After the
+one-time state migration, merging to `main` is the normal way to deploy.
 
 ## Next steps
 

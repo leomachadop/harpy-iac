@@ -51,7 +51,7 @@ AGENTS.md                         # this document (architecture, conventions and
 pytest.ini                        # pytest configuration
 requirements-dev.txt              # test-only dependencies (pytest, boto3)
 infra/
-  main.tf                         # terraform + AWS provider + default_tags
+  main.tf                         # terraform + S3 remote backend + AWS provider + default_tags
   variables.tf                    # input variables (with validations)
   sqs.tf                          # harpy-bot-queue + control queue + power delay queue
   ssm.tf                          # SSM parameters (allowlist, webhook secret, power token/state)
@@ -67,7 +67,7 @@ src/webhook/
   power_store.py                  # /harpy-bot/power-state JSON helpers (SSM)
   power_consumer.py               # delayed switch_1=false consumer Lambda entrypoint
   tests/                          # unit tests (pytest) with fakes, no network/AWS
-.github/workflows/terraform.yml   # CI: fmt, validate, pytest and plan on PRs to main
+.github/workflows/terraform.yml   # CI/CD: pytest, fmt, validate, plan on PRs; plan + apply on push to main / workflow_dispatch
 ```
 
 ## Mandatory cost constraints (US$ 0.00 — AWS Always Free)
@@ -86,8 +86,14 @@ These constraints **must not be broken** without an explicit cost review:
 - **Lambda Python 3.13** using only the standard library (`urllib`, `hmac`, `hashlib`,
   `json`, etc.) + `boto3` (built into the runtime). Do not add layers/external
   dependencies to the runtime.
-- **No extra paid resources**: no X-Ray, Provisioned Concurrency, WAF, KMS CMK, or an S3
-  remote backend (Terraform state is local; never version `*.tfstate`).
+- **No extra paid resources**: no X-Ray, Provisioned Concurrency, WAF or KMS CMK
+  (never version `*.tfstate`).
+- **Approved exception — S3 remote state bucket:** a single private S3 bucket for the
+  Terraform state (`harpy-iac/terraform.tfstate`) is allowed so GitHub Actions can plan
+  and apply against the real infrastructure. It must use S3 default encryption
+  (SSE-S3, no KMS CMK), versioning, Block Public Access, and native S3 lockfiles
+  (`use_lockfile = true`, Terraform >= 1.10) — **no DynamoDB lock table**. The state file
+  is a few KB, so storage/request usage stays negligible.
 - **Configurable AWS region** via `aws_region` (default `sa-east-1`).
 
 ## Webhook Lambda (`src/webhook/`)
@@ -478,8 +484,11 @@ No `ssm:*`, `ssm:GetParametersByPath`, `sqs:*`, `kms:*` or broad managed policie
 
 ## Terraform (`infra/`)
 
-- AWS provider `~> 6.0`, `archive` provider `~> 2.4`, Terraform `>= 1.9.0`.
-- Local state (no remote backend to keep cost at zero). `*.tfstate*` and `*.tfvars` are
+- AWS provider `~> 6.0`, `archive` provider `~> 2.4`, Terraform `>= 1.10.0` (native S3 lockfiles).
+- Remote state in S3 (approved exception above): partial `backend "s3"` in `main.tf` with
+  `key = "harpy-iac/terraform.tfstate"`, `encrypt = true`, `use_lockfile = true`; `bucket`
+  and `region` are passed at `init` via `-backend-config="bucket=<TF_STATE_BUCKET>"` and
+  `-backend-config="region=<AWS_REGION>"`. `*.tfstate*` and `*.tfvars` are
   in `.gitignore` — **never commit** them. `infra/terraform.tfvars.example` documents the
   expected local variables with placeholders.
 - Variables defined in `variables.tf`: `aws_region` (default `sa-east-1`),
@@ -506,7 +515,7 @@ Commands:
 ```bash
 terraform -chdir=infra fmt -recursive
 terraform -chdir=infra fmt -check -recursive
-terraform -chdir=infra init
+terraform -chdir=infra init -backend-config="bucket=<TF_STATE_BUCKET>" -backend-config="region=sa-east-1"
 terraform -chdir=infra validate
 terraform -chdir=infra plan
 terraform -chdir=infra apply
@@ -529,8 +538,10 @@ export TF_VAR_group_profiles_json='{"-1001234567890":"admin"}'  # optional; defa
 
 ### Local AWS provisioning
 
-For local AWS provisioning (production deploy from this machine with local Terraform state),
-read and execute `.claude/skills/provision-aws/SKILL.md` directly when asked.
+Production deploys run automatically in GitHub Actions when changes land on `main`
+(see "CI/CD and GitHub configuration"). For local AWS provisioning (break-glass deploy from
+this machine, after configuring the S3 backend locally), read and execute
+`.claude/skills/provision-aws/SKILL.md` directly when asked.
 
 ## Tests (`pytest`)
 
@@ -579,21 +590,42 @@ the standard library + `boto3`.
 
 ## CI/CD and GitHub configuration
 
-`.github/workflows/terraform.yml` runs on **PRs to `main`**:
+`.github/workflows/terraform.yml` runs on **PRs to `main`**, **pushes to `main`** and
+**`workflow_dispatch`**. All runs share `concurrency: terraform-aws` with
+`cancel-in-progress: false`, so runs are serialized and an in-progress apply is never
+cancelled. The `Terraform` job waits for `Pytest` (`needs: pytest`).
 
-1. **Pytest** — Python 3.13, installs `requirements-dev.txt` and runs `python -m pytest`.
-2. **Terraform** — `terraform fmt -check -recursive`, `terraform init`,
-   `terraform validate` and `terraform plan` in `infra/`, with variables coming from the
-   repository Variables/Secrets (`TF_VAR_*`).
+1. **Pytest** — Python 3.15, installs `requirements-dev.txt` and runs `python -m pytest`.
+2. **Terraform** — `terraform fmt -check -recursive`, `terraform init` with the S3 backend
+   (`-backend-config` from `TF_STATE_BUCKET` and `AWS_REGION`), `terraform validate`, then:
+   - **PR to `main`:** read-only `terraform plan -lock=false` against the real S3 state.
+     If `TF_STATE_BUCKET` is not set yet, the job validates with `init -backend=false`
+     and skips the plan (warning annotation). **Never applies.**
+   - **Push to `main` (merge):** `terraform plan -out=tfplan`, then
+     `terraform apply -auto-approve tfplan` (automatic, no manual approval), then a
+     post-apply health check: `GET` Function URL → `200` and `POST` without secret → `403`
+     (side-effect free, retried up to 5 times).
+   - **`workflow_dispatch`:** same as push to `main`; with the optional `plan_only`
+     input set to `true`, only the saved plan runs (no apply, no health check).
+   - On push/`workflow_dispatch`, a missing `TF_STATE_BUCKET` fails the job with an
+     actionable error.
+
+Variables come from the repository Variables/Secrets (`TF_VAR_*`). All actions run on
+Node 24: `actions/checkout@v7`, `actions/setup-python@v7`, `hashicorp/setup-terraform@v4`.
+
+`GROUP_PROFILES_JSON` is intentionally **not** mapped: `group_profiles_json` defaults to
+`"{}"` and the SSM parameter has `ignore_changes = [value]`; mapping an unset/empty secret
+would fail the JSON object validation.
 
 ### Repository Variables and Secrets (`leomachadop/harpy-iac`)
 
 | Type | Name | Purpose |
 |---|---|---|
-| Variable | `AWS_REGION` | AWS region (`sa-east-1`) → `TF_VAR_aws_region` and `AWS_REGION`. |
+| Variable | `AWS_REGION` | AWS region (`sa-east-1`) → `TF_VAR_aws_region`, `AWS_REGION` and the S3 backend `region`. Defaults to `sa-east-1` when unset. |
 | Variable | `TUYA_BASE_URL` | Tuya endpoint (`https://openapi.tuyaus.com`) → `TF_VAR_tuya_base_url`. |
-| Secret | `AWS_ACCESS_KEY_ID` | AWS credential for `terraform plan`. |
-| Secret | `AWS_SECRET_ACCESS_KEY` | AWS credential for `terraform plan`. |
+| Variable | `TF_STATE_BUCKET` | Name of the private S3 bucket holding the Terraform state → `-backend-config="bucket=..."`. Required for `plan`/`apply`; never commit the bucket name. |
+| Secret | `AWS_ACCESS_KEY_ID` | AWS credential for `terraform plan`/`apply` and S3 state access. |
+| Secret | `AWS_SECRET_ACCESS_KEY` | AWS credential for `terraform plan`/`apply` and S3 state access. |
 | Secret | `TELEGRAM_BOT_TOKEN` | Bot token → `TF_VAR_telegram_bot_token`. |
 | Secret | `TELEGRAM_WEBHOOK_SECRET` | Webhook `secret_token` → `TF_VAR_telegram_webhook_secret`. |
 | Secret | `TUYA_CLIENT_ID` | Tuya Access ID → `TF_VAR_tuya_client_id`. |
@@ -611,6 +643,14 @@ gh secret set TELEGRAM_BOT_TOKEN -R leomachadop/harpy-iac
 
 > While the Secrets hold placeholders, the `Terraform` job fails at the `terraform plan`
 > step (invalid AWS credentials); `fmt`, `validate` and `Pytest` still pass.
+>
+> The IAM user behind `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` needs `s3:ListBucket` on
+> the state bucket and `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` on its objects
+> (the lockfile `harpy-iac/terraform.tfstate.tflock` is deleted when the lock is released).
+>
+> Before the first automated apply, every Secret must hold the real production value —
+> especially `TELEGRAM_WEBHOOK_SECRET`, which has no `ignore_changes`: a divergent value
+> would make Telegram updates fail with `403` until `setWebhook` is called again.
 
 ## Operations — next steps
 
@@ -652,7 +692,7 @@ gh secret set TELEGRAM_BOT_TOKEN -R leomachadop/harpy-iac
    `HARPY_POWER_API_TOKEN` (same value as `/harpy-bot/power-api-token`),
    `HARPY_POWER_DIR`, `HARPY_COMPOSE_DIR` / `HARPY_COMPOSE_FILE`.
 2. Set GitHub secret `POWER_API_TOKEN` (or export `TF_VAR_power_api_token`), then run
-   `terraform -chdir=infra apply` (not in CI/PR) to create `/harpy-bot/power-api-token`
+   let the merge to `main` apply automatically (or `terraform -chdir=infra apply` locally) to create `/harpy-bot/power-api-token`
    (SecureString), `/harpy-bot/power-state`, `harpy-bot-power-delay-queue`, the webhook
    env/IAM updates and `harpy-bot-power-consumer`.
 3. Verify `POST /power/schedule-off` and `POST /power/cancel-off` reject missing/invalid
