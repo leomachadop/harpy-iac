@@ -431,6 +431,24 @@ aws ssm get-parameter \
   --region sa-east-1
 ```
 
+Example allowlist update including the `partner` profile (no `terraform apply` needed;
+the Lambda picks it up within 60s):
+
+```bash
+aws ssm put-parameter \
+  --name /harpy-bot/allowed-users \
+  --type String \
+  --value '{"12345678":"admin","87654321":"guest","23456789":"partner"}' \
+  --overwrite \
+  --region sa-east-1
+```
+
+To route the partner's private chat to profile `partner`, set `PARTNER_CHAT_ID` via the
+Terraform variable `partner_chat_id` (`TF_VAR_partner_chat_id`, local
+`infra/terraform.tfvars`, or the GitHub secret `PARTNER_CHAT_ID`). Leave it empty to
+disable partner routing. It only applies to `private` chats; household `group` /
+`supergroup` chats still resolve to `casa`. Never commit the real Telegram chat ID.
+
 ## SSM, environment variables and IAM
 
 | Resource | Location | Content |
@@ -438,8 +456,8 @@ aws ssm get-parameter \
 | `/harpy-bot/allowed-users` | SSM `String` Standard | Allowlist JSON (updated outside Terraform). |
 | `/harpy-bot/group-profiles` | SSM `String` Standard | Optional supergroup routing JSON `{"<chat_id>": "<profile>"}` (updated outside Terraform; default `{}`). |
 | `/harpy-bot/telegram-webhook-secret` | SSM `SecureString` Standard | `setWebhook` `secret_token`; validated in the header. |
-| `/harpy-bot/power-api-token` | SSM `SecureString` Standard | Bearer token for `/power/*` (constant-time compare); never committed; `ignore_changes` on value. |
-| `/harpy-bot/power-state` | SSM `String` Standard JSON | Power control state (`active_request_id`, `status`, `requested_at`, `cancelled_at`, `updated_at`); `ignore_changes`. |
+| `/harpy-bot/power-api-token` | SSM `SecureString` Standard | Bearer token for `POST /power/schedule-off` and `POST /power/cancel-off` (constant-time `hmac.compare_digest`); never committed; `ignore_changes` on value. Rotate it in SSM (`ignore_changes`) and update `HARPY_POWER_API_TOKEN` on the host. |
+| `/harpy-bot/power-state` | SSM `String` Standard JSON | Power control state `{active_request_id, status, requested_at, cancelled_at, updated_at}` (`status`: `requested \| scheduled \| cancelled \| completed`); `ignore_changes`. |
 | `TELEGRAM_BOT_TOKEN` | Lambda env var (sensitive) | BotFather token. |
 | `TUYA_CLIENT_ID`, `TUYA_CLIENT_SECRET`, `TUYA_DEVICE_ID` | Lambda env var | Tuya project credentials (`CLIENT_SECRET` sensitive). |
 | `TUYA_BASE_URL` | Lambda env var (via Terraform var) | `https://openapi.tuyaus.com` (Western America). |
@@ -510,8 +528,10 @@ export TF_VAR_tuya_client_id=...
 export TF_VAR_tuya_client_secret=...
 export TF_VAR_tuya_device_id=...
 export TF_VAR_allowed_users_json='{"12345678":"admin"}'
-export TF_VAR_partner_chat_id=...   # optional; empty disables partner routing
+export TF_VAR_partner_chat_id=...   # optional; partner private chat routed to profile "partner"; empty disables partner routing
 export TF_VAR_group_profiles_json='{"-1001234567890":"admin"}'  # optional; default "{}"
+export TF_VAR_power_api_token="<random-power-api-token-24+-chars>"  # openssl rand -hex 32
+# Optional (defaults): TF_VAR_aws_region=sa-east-1, TF_VAR_tuya_base_url=https://openapi.tuyaus.com
 ```
 
 ### Local AWS provisioning
@@ -596,15 +616,32 @@ gh variable set TUYA_BASE_URL --body "https://openapi.tuyaus.com" -R leomachadop
 gh secret set TELEGRAM_BOT_TOKEN -R leomachadop/harpy-iac
 ```
 
+Equivalent form with `--repo <owner>/<repo>`, including the other secrets set the same way:
+
+```bash
+gh variable set AWS_REGION --body "sa-east-1" --repo <owner>/<repo>
+gh variable set TUYA_BASE_URL --body "https://openapi.tuyaus.com" --repo <owner>/<repo>
+gh secret set TELEGRAM_BOT_TOKEN --repo <owner>/<repo>
+gh secret set TELEGRAM_WEBHOOK_SECRET --repo <owner>/<repo>
+gh secret set PARTNER_CHAT_ID --repo <owner>/<repo>
+```
+
+Never commit real values: `.env`, `*.tfvars` and `*.tfstate*` are in `.gitignore`. Use
+[`infra/terraform.tfvars.example`](infra/terraform.tfvars.example) as a local template
+with placeholders.
+
 > While the Secrets hold placeholders, the `Terraform` job fails at the `terraform plan`
 > step (invalid AWS credentials); `fmt`, `validate` and `Pytest` still pass.
 
 ## Operations — next steps
 
+Prerequisites: Terraform >= 1.9, AWS credentials allowed to create Lambda, Function URL,
+SQS, SSM, IAM and CloudWatch Logs, a Tuya project (Western America) and a Telegram bot.
+
 1. **Fill in the real Secrets** (`gh secret set ...`) and apply the infrastructure
    (`terraform -chdir=infra apply` with AWS credentials from an IAM user allowed to create
    Lambda, Function URL, SQS, SSM, IAM and CloudWatch Logs).
-2. **Register the Telegram webhook** using the Function URL:
+2. **Register the Telegram webhook** with the Function URL and the same `secret_token`:
 
    ```bash
    FUNCTION_URL=$(terraform -chdir=infra output -raw lambda_function_url)
@@ -619,7 +656,8 @@ gh secret set TELEGRAM_BOT_TOKEN -R leomachadop/harpy-iac
 3. **Update allowed users** via `aws ssm put-parameter --overwrite` (see "Dynamic
    allowlist in SSM"); the Lambda picks it up within 60s.
 4. **Validate the flow**: send a message from an allowed user, check the PC powering-on
-   notice (~30s) when `switch_1` was off, and inspect the queue:
+   notice (~30s) when `switch_1` was off, and inspect the queue (note: `receive-message`
+   consumes the message):
 
    ```bash
    aws sqs receive-message \
@@ -629,8 +667,10 @@ gh secret set TELEGRAM_BOT_TOKEN -R leomachadop/harpy-iac
      --region sa-east-1
    ```
 
-5. **Local agent (Windows)**: consume `harpy-bot-queue` with long polling
-   (`receive_wait_time_seconds = 20`) and handle the `v=1` payload.
+5. **Local agent (Windows)**: implement the agent that consumes `harpy-bot-queue` with
+   long polling (`receive_wait_time_seconds = 20`) and handles the `v=1` payload.
+6. **Real flow test**: test the real Telegram message flow (including the PC-off path →
+   power on + notice).
 
 ### Power control post-deploy checklist (production order)
 
@@ -638,7 +678,8 @@ gh secret set TELEGRAM_BOT_TOKEN -R leomachadop/harpy-iac
    `DRY_RUN=1`, `HARPY_POWER_API_URL` (output `power_api_base_url`),
    `HARPY_POWER_API_TOKEN` (same value as `/harpy-bot/power-api-token`),
    `HARPY_POWER_DIR`, `HARPY_COMPOSE_DIR` / `HARPY_COMPOSE_FILE`.
-2. Set GitHub secret `POWER_API_TOKEN` (or export `TF_VAR_power_api_token`), then run
+2. Configure the `/harpy-bot/power-api-token` secret (GitHub secret `POWER_API_TOKEN` /
+   `TF_VAR_power_api_token`), then run
    `terraform -chdir=infra apply` (not in CI/PR) to create `/harpy-bot/power-api-token`
    (SecureString), `/harpy-bot/power-state`, `harpy-bot-power-delay-queue`, the webhook
    env/IAM updates and `harpy-bot-power-consumer`.
