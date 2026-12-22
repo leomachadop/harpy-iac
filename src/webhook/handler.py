@@ -2,8 +2,11 @@
 
 Flow: Telegram -> Function URL -> Lambda.
 1. Validates the X-Telegram-Bot-Api-Secret-Token header against the secret in SSM.
-2. Processes updates with message.text, a caption or image attachments (photos and
-   image documents) from users in the SSM allowlist.
+2. Processes updates with message.text, a caption, image attachments (photos and
+   image documents) or supported document attachments (text documents such as .md,
+   .txt, .csv and .json, and office documents such as .pdf, .docx, .xlsx, .xls and
+   .pptx) from users in the SSM allowlist. Files are never downloaded by the Lambda;
+   only attachment metadata is forwarded.
 3. Powers on the PC via the Tuya Cloud API if switch_1 is off (and notifies on Telegram).
 4. Enqueues the versioned payload in SQS.
 
@@ -79,6 +82,24 @@ IMAGE_MIME_PREFIX = "image/"
 MAX_REPLY_TEXT_CHARS = 800
 MAX_REPLY_MEDIA_FILENAME_CHARS = 80
 REPLY_TRUNCATION_SUFFIX = "…"
+MAX_ATTACHMENT_FILENAME_CHARS = 200
+ATTACHMENT_CATEGORY_IMAGE = "image"
+ATTACHMENT_CATEGORY_TEXT = "text"
+ATTACHMENT_CATEGORY_OFFICE = "office"
+# Document classification relies on the file name extension first: Telegram often sends
+# text files such as .md as application/octet-stream, text/plain or without mime_type.
+TEXT_DOCUMENT_EXTENSIONS = frozenset({".md", ".markdown", ".txt", ".csv", ".json"})
+OFFICE_DOCUMENT_EXTENSIONS = frozenset({".pdf", ".docx", ".xlsx", ".xls", ".pptx"})
+TEXT_DOCUMENT_MIME_TYPES = frozenset({"application/json"})
+OFFICE_DOCUMENT_MIME_TYPES = frozenset(
+    {
+        "application/pdf",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.ms-excel",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -1080,7 +1101,12 @@ def _extract_text(message: dict[str, Any]) -> str:
 
 
 def _extract_attachments(message: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return metadata for photos and image documents in the message."""
+    """Return metadata for photos and supported documents in the message.
+
+    Photos keep their historical shape. Documents add the optional ``category``
+    (``image``, ``text`` or ``office``) and, when known, the lowercased
+    ``extension``. The Lambda never downloads files or inspects their bytes.
+    """
     attachments: list[dict[str, Any]] = []
 
     photos = message.get("photo")
@@ -1100,28 +1126,96 @@ def _extract_attachments(message: dict[str, Any]) -> list[dict[str, Any]]:
     document = message.get("document")
     if isinstance(document, dict):
         file_id = document.get("file_id")
-        mime_type = document.get("mime_type")
-        if (
-            isinstance(file_id, str)
-            and file_id
-            and isinstance(mime_type, str)
-            and mime_type.lower().startswith(IMAGE_MIME_PREFIX)
-        ):
-            attachment = {
-                "kind": "document",
-                "file_id": file_id,
-                "mime_type": mime_type,
-            }
-            for key in ("file_unique_id", "file_name"):
-                value = document.get(key)
-                if isinstance(value, str) and value:
-                    attachment[key] = value
+        classified = _classify_document(document)
+        if isinstance(file_id, str) and file_id and classified is not None:
+            category, extension = classified
+            attachment = {"kind": "document", "file_id": file_id}
+            mime_type = document.get("mime_type")
+            if isinstance(mime_type, str) and mime_type:
+                attachment["mime_type"] = mime_type
+            unique_id = document.get("file_unique_id")
+            if isinstance(unique_id, str) and unique_id:
+                attachment["file_unique_id"] = unique_id
+            file_name = _sanitize_attachment_filename(document.get("file_name"))
+            if file_name:
+                attachment["file_name"] = file_name
             size = document.get("file_size")
             if _is_int(size):
                 attachment["file_size"] = size
+            attachment["category"] = category
+            if extension:
+                attachment["extension"] = extension
             attachments.append(attachment)
 
     return attachments[:MAX_ATTACHMENTS]
+
+
+def _classify_document(document: dict[str, Any]) -> tuple[str, str] | None:
+    """Return ``(category, extension)`` for a supported document, else ``None``.
+
+    The lowercased file name extension decides first. Image documents keep the
+    historical rule (``mime_type`` starting with ``image/``). Only when the file
+    name is missing or has no extension is ``mime_type`` used as a fallback.
+    Legacy ``.doc`` files are intentionally not supported.
+    """
+    extension = _filename_extension(document.get("file_name"))
+    mime_type = document.get("mime_type")
+    is_image_mime = isinstance(mime_type, str) and mime_type.lower().startswith(
+        IMAGE_MIME_PREFIX
+    )
+
+    if extension in TEXT_DOCUMENT_EXTENSIONS:
+        return ATTACHMENT_CATEGORY_TEXT, extension
+    if extension in OFFICE_DOCUMENT_EXTENSIONS:
+        return ATTACHMENT_CATEGORY_OFFICE, extension
+    if is_image_mime:
+        return ATTACHMENT_CATEGORY_IMAGE, extension
+    if extension:
+        return None
+
+    normalized_mime = _normalized_mime_type(mime_type)
+    if normalized_mime.startswith("text/") or normalized_mime in TEXT_DOCUMENT_MIME_TYPES:
+        return ATTACHMENT_CATEGORY_TEXT, ""
+    if normalized_mime in OFFICE_DOCUMENT_MIME_TYPES:
+        return ATTACHMENT_CATEGORY_OFFICE, ""
+    return None
+
+
+def _filename_extension(raw_name: Any) -> str:
+    """Return the lowercased extension (with dot) of a file name, or ``""``.
+
+    Dotfiles such as ``.md`` and names ending with a dot have no extension.
+    """
+    if not isinstance(raw_name, str):
+        return ""
+    name = raw_name.strip().replace("\\", "/").rsplit("/", 1)[-1]
+    dot = name.rfind(".")
+    if dot <= 0 or dot == len(name) - 1:
+        return ""
+    extension = name[dot:].lower()
+    if any(ch.isspace() for ch in extension):
+        return ""
+    return extension
+
+
+def _normalized_mime_type(mime_type: Any) -> str:
+    """Return the lowercased MIME type without parameters (``; charset=...``)."""
+    if not isinstance(mime_type, str):
+        return ""
+    return mime_type.split(";", 1)[0].strip().lower()
+
+
+def _sanitize_attachment_filename(raw_name: Any) -> str:
+    """Clean a document file name the same way ``_media_label`` does (cap 200 chars)."""
+    if not isinstance(raw_name, str):
+        return ""
+    cleaned = "".join(
+        ch if ch >= " " and ch not in "[]\x7f" else " " for ch in raw_name
+    )
+    name = " ".join(cleaned.split())
+    if len(name) > MAX_ATTACHMENT_FILENAME_CHARS:
+        name = name[: MAX_ATTACHMENT_FILENAME_CHARS - 1] + REPLY_TRUNCATION_SUFFIX
+    return name
 
 
 def _non_negative_int(value: Any) -> int:

@@ -126,9 +126,22 @@ Files:
      is ignored and logged as `invalid_partner_chat_id_config` without the raw value.
    - other `chat.type` `private` → profile equals the value mapped to the ID in the JSON
      (e.g., `admin`, `guest`, `partner`). A `"casa"` value in the JSON is also allowed.
-3. **Message filter** — process only updates containing `message.text` (a string).
-   Photos, stickers, documents, captions, `edited_message`, `callback_query`,
-   `channel_post`, etc. → immediate `200 OK`, no side effects. Malformed messages (missing
+3. **Message filter** — process updates containing `message.text` (a string), a
+   `message.caption`, photos, image documents or supported document attachments.
+   Supported documents: text files (`.md`, `.markdown`, `.txt`, `.csv`, `.json` →
+   `category: "text"`) and office files (`.pdf`, `.docx`, `.xlsx`, `.xls`, `.pptx` →
+   `category: "office"`). Classification uses the lowercased `file_name` extension
+   first (Telegram often sends `.md` as `application/octet-stream`, `text/plain` or
+   without `mime_type`); image documents keep the historical rule (`mime_type`
+   starting with `image/` → `category: "image"`); only when `file_name` is missing or
+   has no extension is `mime_type` used as a fallback (`text/*` or
+   `application/json` → `text`; PDF/DOCX/XLSX/XLS/PPTX MIME types → `office`).
+   Files larger than 20 MB are still enqueued with their `file_size` so the worker can
+   inform the user. The Lambda never downloads files or inspects their bytes.
+   Stickers, unsupported documents (`.zip`, `.exe`, `.dmg`, legacy `.doc`, ...)
+   without text, `edited_message`, `callback_query`,
+   `channel_post`, etc. → immediate `200 OK`, no side effects (an unsupported document
+   sent with a caption still enqueues the caption, without the file). Malformed messages (missing
    integer `from.id`, `chat.id`, `chat.type` or `message_id`, or a `message_thread_id`
    that is not a positive integer when present) are also ignored with `200 OK`. Forum
    topics are regular `message` updates in a `supergroup`; `message.message_thread_id`
@@ -244,9 +257,9 @@ Files:
 | `from_id` | `message.from.id` (sender validated against the allowlist). |
 | `message_id` | `message.message_id`. |
 | `message_thread_id` | Optional `message.message_thread_id` (positive integer) for forum topic messages; `null` for private chats, regular groups and the forum General topic. |
-| `text` | `message.text` (or `message.caption` for photos/image documents). |
+| `text` | `message.text` (or `message.caption` for photos and documents). |
 | `raw_update` | Complete Telegram update object. |
-| `attachments` | Optional list of inbound photo/image-document metadata. |
+| `attachments` | Optional list of inbound photo/document metadata (omitted when absent). Photos: `kind: "photo"`, `file_id`, optional `file_unique_id`, `width`, `height`, `file_size`. Documents: `kind: "document"`, `file_id`, optional `mime_type`, `file_unique_id`, `file_name` (sanitized: control characters and `[` `]` replaced by spaces, whitespace collapsed, capped at 200 chars), `file_size`, plus `category` (`image`, `text` or `office`) and `extension` (lowercased, with dot, when the file name has one). `v` stays `1` and `kind` stays `document`, so the contract is backward compatible. |
 | `reply_to` | Optional one-level reply context (omitted when absent/ignored). `message_id`, `from_is_bot` (from `from.is_bot`, `false` when `from` is absent), `source` (`quote`, `text`, `caption`, or `media` for media without text), `text` (selected `message.quote.text` first, then replied `text`/`caption`, capped at 800 chars with `…`), and optional `media` indicator (`[foto]`, `[documento: name.md]`, `[áudio: name]`, `[voz]`, …). Never follows nested `reply_to_message`; ignores `external_reply`, `forum_topic_created` and contentless service/anchor messages. |
 
 ### Control queue payload (`v = 1`, `harpy-bot-control-queue`)
@@ -552,7 +565,7 @@ read and execute `.claude/skills/provision-aws/SKILL.md` directly when asked.
   covers topic anchors/service messages (ignored), user/bot text replies, `quote.text`
   precedence, photo/document/audio/voice indicators (including bot `.md` documents),
   media-only replies (`source: media`), missing `from`, 800-char truncation,
-  non-recursion and `external_reply` safety.
+  non-recursion and `external_reply` safety. Document attachments (`src/webhook/tests/test_document_attachments.py`) cover `.md`/`.markdown` with every common `mime_type` (including missing), `.txt`/`.csv`/`.json`, office formats with and without caption, uppercase extensions, MIME fallback for extensionless names, files over 20 MB, `file_name` sanitization and length cap, rejected types (`.zip`, `.exe`, `.doc`), malformed documents, topics, replies, logging privacy and photo/text regressions.
 
 ```bash
 python -m venv .venv

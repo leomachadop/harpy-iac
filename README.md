@@ -86,8 +86,14 @@ src/webhook/
    - `private` chat matching the optional `PARTNER_CHAT_ID` → profile `partner`.
    - other `private` chats → profile equals the value in the JSON (`admin`, `guest`,
      `partner`, `casa`, etc.).
-3. **Filter:** only updates with `message.text` are processed. Photos, stickers,
-   `callback_query`, `edited_message`, etc. → `200 OK` with no side effects. Forum topic
+3. **Filter:** updates with `message.text`, a `message.caption`, photos, image
+   documents or supported document attachments are processed. Supported documents are
+   text files (`.md`, `.markdown`, `.txt`, `.csv`, `.json`) and office files (`.pdf`,
+   `.docx`, `.xlsx`, `.xls`, `.pptx`), classified by file extension first and by
+   `mime_type` only when the name has no extension. Other media (stickers, `.zip`,
+   `.exe`, legacy `.doc`, ...), `callback_query`, `edited_message`, etc. → `200 OK` with
+   no side effects (an unsupported document sent with a caption still enqueues the
+   caption, without the file). The Lambda never downloads files. Forum topic
    messages (supergroups with topics) are regular messages; `message_thread_id` is
    passed through in the SQS payload and the power-on notice is sent in the same topic.
 4. **Tuya:** checks `switch_1`; if `false`, turns the device on and sends a Telegram

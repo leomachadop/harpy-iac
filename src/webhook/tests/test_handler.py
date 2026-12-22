@@ -455,9 +455,15 @@ def test_invalid_base64_body_returns_200_without_side_effects():
         pytest.param(
             make_update(
                 text=None,
-                message_overrides={"document": {"file_id": "doc", "mime_type": "application/pdf"}},
+                message_overrides={
+                    "document": {
+                        "file_id": "doc",
+                        "file_name": "archive.zip",
+                        "mime_type": "application/zip",
+                    }
+                },
             ),
-            id="document_not_image",
+            id="document_not_supported",
         ),
         pytest.param(
             make_update(text=None, message_overrides={"photo": []}),
@@ -572,6 +578,8 @@ def test_image_document_is_enqueued_with_metadata():
             "file_unique_id": "uniq-1",
             "file_name": "IMG_0001.JPG",
             "file_size": 1234567,
+            "category": "image",
+            "extension": ".jpg",
         }
     ]
 
