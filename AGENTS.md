@@ -51,7 +51,7 @@ AGENTS.md                         # this document (architecture, conventions and
 pytest.ini                        # pytest configuration
 requirements-dev.txt              # test-only dependencies (pytest, boto3)
 infra/
-  main.tf                         # terraform + AWS provider + default_tags
+  main.tf                         # terraform + S3 remote backend + AWS provider + default_tags
   variables.tf                    # input variables (with validations)
   sqs.tf                          # harpy-bot-queue + control queue + power delay queue
   ssm.tf                          # SSM parameters (allowlist, webhook secret, power token/state)
@@ -67,7 +67,7 @@ src/webhook/
   power_store.py                  # /harpy-bot/power-state JSON helpers (SSM)
   power_consumer.py               # delayed switch_1=false consumer Lambda entrypoint
   tests/                          # unit tests (pytest) with fakes, no network/AWS
-.github/workflows/terraform.yml   # CI: fmt, validate, pytest and plan on PRs to main
+.github/workflows/terraform.yml   # CI/CD: pytest, fmt, validate, plan on PRs; plan + apply on push to main / workflow_dispatch
 ```
 
 ## Mandatory cost constraints (US$ 0.00 — AWS Always Free)
@@ -86,8 +86,14 @@ These constraints **must not be broken** without an explicit cost review:
 - **Lambda Python 3.13** using only the standard library (`urllib`, `hmac`, `hashlib`,
   `json`, etc.) + `boto3` (built into the runtime). Do not add layers/external
   dependencies to the runtime.
-- **No extra paid resources**: no X-Ray, Provisioned Concurrency, WAF, KMS CMK, or an S3
-  remote backend (Terraform state is local; never version `*.tfstate`).
+- **No extra paid resources**: no X-Ray, Provisioned Concurrency, WAF or KMS CMK
+  (never version `*.tfstate`).
+- **Approved exception — S3 remote state bucket:** a single private S3 bucket for the
+  Terraform state (`harpy-iac/terraform.tfstate`) is allowed so GitHub Actions can plan
+  and apply against the real infrastructure. It must use S3 default encryption
+  (SSE-S3, no KMS CMK), versioning, Block Public Access, and native S3 lockfiles
+  (`use_lockfile = true`, Terraform >= 1.10) — **no DynamoDB lock table**. The state file
+  is a few KB, so storage/request usage stays negligible.
 - **Configurable AWS region** via `aws_region` (default `sa-east-1`).
 
 ## Webhook Lambda (`src/webhook/`)
@@ -126,9 +132,22 @@ Files:
      is ignored and logged as `invalid_partner_chat_id_config` without the raw value.
    - other `chat.type` `private` → profile equals the value mapped to the ID in the JSON
      (e.g., `admin`, `guest`, `partner`). A `"casa"` value in the JSON is also allowed.
-3. **Message filter** — process only updates containing `message.text` (a string).
-   Photos, stickers, documents, captions, `edited_message`, `callback_query`,
-   `channel_post`, etc. → immediate `200 OK`, no side effects. Malformed messages (missing
+3. **Message filter** — process updates containing `message.text` (a string), a
+   `message.caption`, photos, image documents or supported document attachments.
+   Supported documents: text files (`.md`, `.markdown`, `.txt`, `.csv`, `.json` →
+   `category: "text"`) and office files (`.pdf`, `.docx`, `.xlsx`, `.xls`, `.pptx` →
+   `category: "office"`). Classification uses the lowercased `file_name` extension
+   first (Telegram often sends `.md` as `application/octet-stream`, `text/plain` or
+   without `mime_type`); image documents keep the historical rule (`mime_type`
+   starting with `image/` → `category: "image"`); only when `file_name` is missing or
+   has no extension is `mime_type` used as a fallback (`text/*` or
+   `application/json` → `text`; PDF/DOCX/XLSX/XLS/PPTX MIME types → `office`).
+   Files larger than 20 MB are still enqueued with their `file_size` so the worker can
+   inform the user. The Lambda never downloads files or inspects their bytes.
+   Stickers, unsupported documents (`.zip`, `.exe`, `.dmg`, legacy `.doc`, ...)
+   without text, `edited_message`, `callback_query`,
+   `channel_post`, etc. → immediate `200 OK`, no side effects (an unsupported document
+   sent with a caption still enqueues the caption, without the file). Malformed messages (missing
    integer `from.id`, `chat.id`, `chat.type` or `message_id`, or a `message_thread_id`
    that is not a positive integer when present) are also ignored with `200 OK`. Forum
    topics are regular `message` updates in a `supergroup`; `message.message_thread_id`
@@ -244,9 +263,9 @@ Files:
 | `from_id` | `message.from.id` (sender validated against the allowlist). |
 | `message_id` | `message.message_id`. |
 | `message_thread_id` | Optional `message.message_thread_id` (positive integer) for forum topic messages; `null` for private chats, regular groups and the forum General topic. |
-| `text` | `message.text` (or `message.caption` for photos/image documents). |
+| `text` | `message.text` (or `message.caption` for photos and documents). |
 | `raw_update` | Complete Telegram update object. |
-| `attachments` | Optional list of inbound photo/image-document metadata. |
+| `attachments` | Optional list of inbound photo/document metadata (omitted when absent). Photos: `kind: "photo"`, `file_id`, optional `file_unique_id`, `width`, `height`, `file_size`. Documents: `kind: "document"`, `file_id`, optional `mime_type`, `file_unique_id`, `file_name` (sanitized: control characters and `[` `]` replaced by spaces, whitespace collapsed, capped at 200 chars), `file_size`, plus `category` (`image`, `text` or `office`) and `extension` (lowercased, with dot, when the file name has one). `v` stays `1` and `kind` stays `document`, so the contract is backward compatible. |
 | `reply_to` | Optional one-level reply context (omitted when absent/ignored). `message_id`, `from_is_bot` (from `from.is_bot`, `false` when `from` is absent), `source` (`quote`, `text`, `caption`, or `media` for media without text), `text` (selected `message.quote.text` first, then replied `text`/`caption`, capped at 800 chars with `…`), and optional `media` indicator (`[foto]`, `[documento: name.md]`, `[áudio: name]`, `[voz]`, …). Never follows nested `reply_to_message`; ignores `external_reply`, `forum_topic_created` and contentless service/anchor messages. |
 
 ### Control queue payload (`v = 1`, `harpy-bot-control-queue`)
@@ -431,6 +450,24 @@ aws ssm get-parameter \
   --region sa-east-1
 ```
 
+Example allowlist update including the `partner` profile (no `terraform apply` needed;
+the Lambda picks it up within 60s):
+
+```bash
+aws ssm put-parameter \
+  --name /harpy-bot/allowed-users \
+  --type String \
+  --value '{"12345678":"admin","87654321":"guest","23456789":"partner"}' \
+  --overwrite \
+  --region sa-east-1
+```
+
+To route the partner's private chat to profile `partner`, set `PARTNER_CHAT_ID` via the
+Terraform variable `partner_chat_id` (`TF_VAR_partner_chat_id`, local
+`infra/terraform.tfvars`, or the GitHub secret `PARTNER_CHAT_ID`). Leave it empty to
+disable partner routing. It only applies to `private` chats; household `group` /
+`supergroup` chats still resolve to `casa`. Never commit the real Telegram chat ID.
+
 ## SSM, environment variables and IAM
 
 | Resource | Location | Content |
@@ -438,8 +475,8 @@ aws ssm get-parameter \
 | `/harpy-bot/allowed-users` | SSM `String` Standard | Allowlist JSON (updated outside Terraform). |
 | `/harpy-bot/group-profiles` | SSM `String` Standard | Optional supergroup routing JSON `{"<chat_id>": "<profile>"}` (updated outside Terraform; default `{}`). |
 | `/harpy-bot/telegram-webhook-secret` | SSM `SecureString` Standard | `setWebhook` `secret_token`; validated in the header. |
-| `/harpy-bot/power-api-token` | SSM `SecureString` Standard | Bearer token for `/power/*` (constant-time compare); never committed; `ignore_changes` on value. |
-| `/harpy-bot/power-state` | SSM `String` Standard JSON | Power control state (`active_request_id`, `status`, `requested_at`, `cancelled_at`, `updated_at`); `ignore_changes`. |
+| `/harpy-bot/power-api-token` | SSM `SecureString` Standard | Bearer token for `POST /power/schedule-off` and `POST /power/cancel-off` (constant-time `hmac.compare_digest`); never committed; `ignore_changes` on value. Rotate it in SSM (`ignore_changes`) and update `HARPY_POWER_API_TOKEN` on the host. |
+| `/harpy-bot/power-state` | SSM `String` Standard JSON | Power control state `{active_request_id, status, requested_at, cancelled_at, updated_at}` (`status`: `requested \| scheduled \| cancelled \| completed`); `ignore_changes`. |
 | `TELEGRAM_BOT_TOKEN` | Lambda env var (sensitive) | BotFather token. |
 | `TUYA_CLIENT_ID`, `TUYA_CLIENT_SECRET`, `TUYA_DEVICE_ID` | Lambda env var | Tuya project credentials (`CLIENT_SECRET` sensitive). |
 | `TUYA_BASE_URL` | Lambda env var (via Terraform var) | `https://openapi.tuyaus.com` (Western America). |
@@ -465,8 +502,11 @@ No `ssm:*`, `ssm:GetParametersByPath`, `sqs:*`, `kms:*` or broad managed policie
 
 ## Terraform (`infra/`)
 
-- AWS provider `~> 6.0`, `archive` provider `~> 2.4`, Terraform `>= 1.9.0`.
-- Local state (no remote backend to keep cost at zero). `*.tfstate*` and `*.tfvars` are
+- AWS provider `~> 6.0`, `archive` provider `~> 2.4`, Terraform `>= 1.10.0` (native S3 lockfiles).
+- Remote state in S3 (approved exception above): partial `backend "s3"` in `main.tf` with
+  `key = "harpy-iac/terraform.tfstate"`, `encrypt = true`, `use_lockfile = true`; `bucket`
+  and `region` are passed at `init` via `-backend-config="bucket=<TF_STATE_BUCKET>"` and
+  `-backend-config="region=<AWS_REGION>"`. `*.tfstate*` and `*.tfvars` are
   in `.gitignore` — **never commit** them. `infra/terraform.tfvars.example` documents the
   expected local variables with placeholders.
 - Variables defined in `variables.tf`: `aws_region` (default `sa-east-1`),
@@ -493,7 +533,7 @@ Commands:
 ```bash
 terraform -chdir=infra fmt -recursive
 terraform -chdir=infra fmt -check -recursive
-terraform -chdir=infra init
+terraform -chdir=infra init -backend-config="bucket=<TF_STATE_BUCKET>" -backend-config="region=sa-east-1"
 terraform -chdir=infra validate
 terraform -chdir=infra plan
 terraform -chdir=infra apply
@@ -510,14 +550,18 @@ export TF_VAR_tuya_client_id=...
 export TF_VAR_tuya_client_secret=...
 export TF_VAR_tuya_device_id=...
 export TF_VAR_allowed_users_json='{"12345678":"admin"}'
-export TF_VAR_partner_chat_id=...   # optional; empty disables partner routing
+export TF_VAR_partner_chat_id=...   # optional; partner private chat routed to profile "partner"; empty disables partner routing
 export TF_VAR_group_profiles_json='{"-1001234567890":"admin"}'  # optional; default "{}"
+export TF_VAR_power_api_token="<random-power-api-token-24+-chars>"  # openssl rand -hex 32
+# Optional (defaults): TF_VAR_aws_region=sa-east-1, TF_VAR_tuya_base_url=https://openapi.tuyaus.com
 ```
 
 ### Local AWS provisioning
 
-For local AWS provisioning (production deploy from this machine with local Terraform state),
-read and execute `.claude/skills/provision-aws/SKILL.md` directly when asked.
+Production deploys run automatically in GitHub Actions when changes land on `main`
+(see "CI/CD and GitHub configuration"). For local AWS provisioning (break-glass deploy from
+this machine, after configuring the S3 backend locally), read and execute
+`.claude/skills/provision-aws/SKILL.md` directly when asked.
 
 ## Tests (`pytest`)
 
@@ -552,7 +596,7 @@ read and execute `.claude/skills/provision-aws/SKILL.md` directly when asked.
   covers topic anchors/service messages (ignored), user/bot text replies, `quote.text`
   precedence, photo/document/audio/voice indicators (including bot `.md` documents),
   media-only replies (`source: media`), missing `from`, 800-char truncation,
-  non-recursion and `external_reply` safety.
+  non-recursion and `external_reply` safety. Document attachments (`src/webhook/tests/test_document_attachments.py`) cover `.md`/`.markdown` with every common `mime_type` (including missing), `.txt`/`.csv`/`.json`, office formats with and without caption, uppercase extensions, MIME fallback for extensionless names, files over 20 MB, `file_name` sanitization and length cap, rejected types (`.zip`, `.exe`, `.doc`), malformed documents, topics, replies, logging privacy and photo/text regressions.
 
 ```bash
 python -m venv .venv
@@ -566,21 +610,42 @@ the standard library + `boto3`.
 
 ## CI/CD and GitHub configuration
 
-`.github/workflows/terraform.yml` runs on **PRs to `main`**:
+`.github/workflows/terraform.yml` runs on **PRs to `main`**, **pushes to `main`** and
+**`workflow_dispatch`**. All runs share `concurrency: terraform-aws` with
+`cancel-in-progress: false`, so runs are serialized and an in-progress apply is never
+cancelled. The `Terraform` job waits for `Pytest` (`needs: pytest`).
 
-1. **Pytest** — Python 3.13, installs `requirements-dev.txt` and runs `python -m pytest`.
-2. **Terraform** — `terraform fmt -check -recursive`, `terraform init`,
-   `terraform validate` and `terraform plan` in `infra/`, with variables coming from the
-   repository Variables/Secrets (`TF_VAR_*`).
+1. **Pytest** — Python 3.15, installs `requirements-dev.txt` and runs `python -m pytest`.
+2. **Terraform** — `terraform fmt -check -recursive`, `terraform init` with the S3 backend
+   (`-backend-config` from `TF_STATE_BUCKET` and `AWS_REGION`), `terraform validate`, then:
+   - **PR to `main`:** read-only `terraform plan -lock=false` against the real S3 state.
+     If `TF_STATE_BUCKET` is not set yet, the job validates with `init -backend=false`
+     and skips the plan (warning annotation). **Never applies.**
+   - **Push to `main` (merge):** `terraform plan -out=tfplan`, then
+     `terraform apply -auto-approve tfplan` (automatic, no manual approval), then a
+     post-apply health check: `GET` Function URL → `200` and `POST` without secret → `403`
+     (side-effect free, retried up to 5 times).
+   - **`workflow_dispatch`:** same as push to `main`; with the optional `plan_only`
+     input set to `true`, only the saved plan runs (no apply, no health check).
+   - On push/`workflow_dispatch`, a missing `TF_STATE_BUCKET` fails the job with an
+     actionable error.
+
+Variables come from the repository Variables/Secrets (`TF_VAR_*`). All actions run on
+Node 24: `actions/checkout@v7`, `actions/setup-python@v7`, `hashicorp/setup-terraform@v4`.
+
+`GROUP_PROFILES_JSON` is intentionally **not** mapped: `group_profiles_json` defaults to
+`"{}"` and the SSM parameter has `ignore_changes = [value]`; mapping an unset/empty secret
+would fail the JSON object validation.
 
 ### Repository Variables and Secrets (`leomachadop/harpy-iac`)
 
 | Type | Name | Purpose |
 |---|---|---|
-| Variable | `AWS_REGION` | AWS region (`sa-east-1`) → `TF_VAR_aws_region` and `AWS_REGION`. |
+| Variable | `AWS_REGION` | AWS region (`sa-east-1`) → `TF_VAR_aws_region`, `AWS_REGION` and the S3 backend `region`. Defaults to `sa-east-1` when unset. |
 | Variable | `TUYA_BASE_URL` | Tuya endpoint (`https://openapi.tuyaus.com`) → `TF_VAR_tuya_base_url`. |
-| Secret | `AWS_ACCESS_KEY_ID` | AWS credential for `terraform plan`. |
-| Secret | `AWS_SECRET_ACCESS_KEY` | AWS credential for `terraform plan`. |
+| Variable | `TF_STATE_BUCKET` | Name of the private S3 bucket holding the Terraform state → `-backend-config="bucket=..."`. Required for `plan`/`apply`; never commit the bucket name. |
+| Secret | `AWS_ACCESS_KEY_ID` | AWS credential for `terraform plan`/`apply` and S3 state access. |
+| Secret | `AWS_SECRET_ACCESS_KEY` | AWS credential for `terraform plan`/`apply` and S3 state access. |
 | Secret | `TELEGRAM_BOT_TOKEN` | Bot token → `TF_VAR_telegram_bot_token`. |
 | Secret | `TELEGRAM_WEBHOOK_SECRET` | Webhook `secret_token` → `TF_VAR_telegram_webhook_secret`. |
 | Secret | `TUYA_CLIENT_ID` | Tuya Access ID → `TF_VAR_tuya_client_id`. |
@@ -596,15 +661,40 @@ gh variable set TUYA_BASE_URL --body "https://openapi.tuyaus.com" -R leomachadop
 gh secret set TELEGRAM_BOT_TOKEN -R leomachadop/harpy-iac
 ```
 
+Equivalent form with `--repo <owner>/<repo>`, including the other secrets set the same way:
+
+```bash
+gh variable set AWS_REGION --body "sa-east-1" --repo <owner>/<repo>
+gh variable set TUYA_BASE_URL --body "https://openapi.tuyaus.com" --repo <owner>/<repo>
+gh secret set TELEGRAM_BOT_TOKEN --repo <owner>/<repo>
+gh secret set TELEGRAM_WEBHOOK_SECRET --repo <owner>/<repo>
+gh secret set PARTNER_CHAT_ID --repo <owner>/<repo>
+```
+
+Never commit real values: `.env`, `*.tfvars` and `*.tfstate*` are in `.gitignore`. Use
+[`infra/terraform.tfvars.example`](infra/terraform.tfvars.example) as a local template
+with placeholders.
+
 > While the Secrets hold placeholders, the `Terraform` job fails at the `terraform plan`
 > step (invalid AWS credentials); `fmt`, `validate` and `Pytest` still pass.
+>
+> The IAM user behind `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` needs `s3:ListBucket` on
+> the state bucket and `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` on its objects
+> (the lockfile `harpy-iac/terraform.tfstate.tflock` is deleted when the lock is released).
+>
+> Before the first automated apply, every Secret must hold the real production value —
+> especially `TELEGRAM_WEBHOOK_SECRET`, which has no `ignore_changes`: a divergent value
+> would make Telegram updates fail with `403` until `setWebhook` is called again.
 
 ## Operations — next steps
+
+Prerequisites: Terraform >= 1.9, AWS credentials allowed to create Lambda, Function URL,
+SQS, SSM, IAM and CloudWatch Logs, a Tuya project (Western America) and a Telegram bot.
 
 1. **Fill in the real Secrets** (`gh secret set ...`) and apply the infrastructure
    (`terraform -chdir=infra apply` with AWS credentials from an IAM user allowed to create
    Lambda, Function URL, SQS, SSM, IAM and CloudWatch Logs).
-2. **Register the Telegram webhook** using the Function URL:
+2. **Register the Telegram webhook** with the Function URL and the same `secret_token`:
 
    ```bash
    FUNCTION_URL=$(terraform -chdir=infra output -raw lambda_function_url)
@@ -619,7 +709,8 @@ gh secret set TELEGRAM_BOT_TOKEN -R leomachadop/harpy-iac
 3. **Update allowed users** via `aws ssm put-parameter --overwrite` (see "Dynamic
    allowlist in SSM"); the Lambda picks it up within 60s.
 4. **Validate the flow**: send a message from an allowed user, check the PC powering-on
-   notice (~30s) when `switch_1` was off, and inspect the queue:
+   notice (~30s) when `switch_1` was off, and inspect the queue (note: `receive-message`
+   consumes the message):
 
    ```bash
    aws sqs receive-message \
@@ -629,8 +720,10 @@ gh secret set TELEGRAM_BOT_TOKEN -R leomachadop/harpy-iac
      --region sa-east-1
    ```
 
-5. **Local agent (Windows)**: consume `harpy-bot-queue` with long polling
-   (`receive_wait_time_seconds = 20`) and handle the `v=1` payload.
+5. **Local agent (Windows)**: implement the agent that consumes `harpy-bot-queue` with
+   long polling (`receive_wait_time_seconds = 20`) and handles the `v=1` payload.
+6. **Real flow test**: test the real Telegram message flow (including the PC-off path →
+   power on + notice).
 
 ### Power control post-deploy checklist (production order)
 
@@ -638,8 +731,9 @@ gh secret set TELEGRAM_BOT_TOKEN -R leomachadop/harpy-iac
    `DRY_RUN=1`, `HARPY_POWER_API_URL` (output `power_api_base_url`),
    `HARPY_POWER_API_TOKEN` (same value as `/harpy-bot/power-api-token`),
    `HARPY_POWER_DIR`, `HARPY_COMPOSE_DIR` / `HARPY_COMPOSE_FILE`.
-2. Set GitHub secret `POWER_API_TOKEN` (or export `TF_VAR_power_api_token`), then run
-   `terraform -chdir=infra apply` (not in CI/PR) to create `/harpy-bot/power-api-token`
+2. Configure the `/harpy-bot/power-api-token` secret (GitHub secret `POWER_API_TOKEN` /
+   `TF_VAR_power_api_token`), then let the merge to `main` apply automatically (or run
+   `terraform -chdir=infra apply` locally) to create `/harpy-bot/power-api-token`
    (SecureString), `/harpy-bot/power-state`, `harpy-bot-power-delay-queue`, the webhook
    env/IAM updates and `harpy-bot-power-consumer`.
 3. Verify `POST /power/schedule-off` and `POST /power/cancel-off` reject missing/invalid

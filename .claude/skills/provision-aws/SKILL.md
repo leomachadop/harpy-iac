@@ -1,36 +1,48 @@
 ---
 name: provision-aws
-description: Local AWS provisioning runbook for harpy-iac (production deploy from the local machine using local Terraform state). Use when the user asks to provision the IaC, deploy to AWS, or publish a new webhook Lambda version — e.g. "provisiona o IaC", "deploy na AWS", "publica a Lambda", "provisionamento local na AWS".
+description: AWS provisioning runbook for harpy-iac. Production deploys run automatically in GitHub Actions on merge to main (S3 remote state); this runbook covers the one-time state migration bootstrap and break-glass local deploys. Use when the user asks to provision the IaC, deploy to AWS, publish a new webhook Lambda version, or set up/migrate the remote state — e.g. "provisiona o IaC", "deploy na AWS", "publica a Lambda", "provisionamento local na AWS".
 ---
 
-# Local AWS provisioning (production deploy)
+# AWS provisioning (CI-driven deploy + bootstrap)
 
-Local-only runbook for `harpy-iac`: local Terraform state (`infra/terraform.tfstate`) and
-deploy executed from the local machine. Follow the steps below in order without
-re-discussing the method; stop only on a failure or on a destructive/unexpected change in
-the `plan`.
+Production deploys of `harpy-iac` are **CI-driven**: when a change lands on `main` (merge
+or push), `.github/workflows/terraform.yml` runs `pytest`, `terraform fmt/init/validate`,
+`terraform plan -out=tfplan` and `terraform apply -auto-approve tfplan` against the S3
+remote state, then a post-apply health check (`GET` Function URL → `200`, `POST` without
+secret → `403`). `workflow_dispatch` re-runs the same flow manually (`plan_only: true`
+plans without applying). PRs to `main` only plan and never apply.
+
+Use the local steps below only for:
+
+1. the **one-time bootstrap** (create the S3 state bucket and migrate the local state), or
+2. a **break-glass local deploy** explicitly requested by the user (e.g. GitHub Actions
+   unavailable). Never run a local apply while a CI apply may be running.
 
 ## Rules
 
-- **Strictly local:** local state and deploy from this machine. Do not propose a remote
-  backend (S3/HCP), GitHub Actions, or PR validation/review when the request is just to
-  provision.
+- **Prefer CI:** for a normal deploy, the path is a PR to `main` and a merge; do not run
+  a local apply unless the user explicitly asks for a local/break-glass deploy.
 - **Direct execution:** run the steps in order. Do not ask for confirmation of the standard
   flow; stop only on failure or if `terraform plan` shows a destructive or unexpected
   change.
 - **Security:** never print, echo, log, commit, or include in summaries any secret, token,
-  credential, `.env` value, Terraform state value, or `-var-file` content. Never send real
-  Telegram messages during the health probes.
-- **Cleanup:** temporary files (`-var-file` and saved plan) live in the OS temp directory
-  (outside the repo). Remove all of them at the end, even on error (register a `trap` /
-  `finally` cleanup before creating them).
+  credential, `.env` value, Terraform state value, bucket name in commits, or `-var-file`
+  content. Never send real Telegram messages during the health probes.
+- **Cleanup:** temporary files (`-var-file`, saved plan, pulled state) live in the OS temp
+  directory (outside the repo). Remove all of them at the end, even on error (register a
+  `trap` / `finally` cleanup before creating them).
 
 ## Exact paths and names
 
 - Repo root: `harpy-iac`; Terraform root: `infra/` — run `terraform -chdir=infra ...` from
   the repo root.
-- State: local `infra/terraform.tfstate` (never versioned; `*.tfstate*` and `*.tfvars` are
-  gitignored).
+- State: S3 remote backend, object `harpy-iac/terraform.tfstate` in the private bucket
+  named by `TF_STATE_BUCKET` (region `AWS_REGION`, default `sa-east-1`), encrypted, with
+  native S3 lockfiles (`use_lockfile = true`). Before the one-time migration the state is
+  the local `infra/terraform.tfstate`. State files are never versioned (`*.tfstate*` and
+  `*.tfvars` are gitignored).
+- Backend init (after migration):
+  `terraform -chdir=infra init -reconfigure -backend-config="bucket=${TF_STATE_BUCKET}" -backend-config="region=${AWS_REGION}"`
 - Lambda source: `src/webhook/` (entrypoint `handler.lambda_handler`); the `archive_file`
   data source builds `build/harpy-bot-webhook.zip` during plan/apply.
 - Lambda: `harpy-bot-webhook`, runtime `python3.13`, handler `handler.lambda_handler`.
@@ -42,6 +54,44 @@ the `plan`.
 - Python: `.venv/Scripts/python` on Windows (`.venv/bin/python` on Linux/macOS).
 - Terraform resolves relative `-var-file`/`-out` paths against the `-chdir` directory, so
   always pass absolute paths for temporary files.
+
+## Step 0 — One-time bootstrap (only before the first CI apply)
+
+Skip this step if `terraform -chdir=infra init` already reports the S3 backend and
+`infra/terraform.tfstate` no longer exists locally.
+
+1. Load AWS credentials (Step 2) and choose a globally unique bucket name; keep it in
+   `TF_STATE_BUCKET` (do not commit it).
+2. Create the private bucket (skip creation if it already exists):
+
+   ```bash
+   export AWS_REGION=sa-east-1
+   export TF_STATE_BUCKET="<unique-private-bucket-name>"
+   aws s3api create-bucket --bucket "${TF_STATE_BUCKET}" --region "${AWS_REGION}" \
+     --create-bucket-configuration LocationConstraint="${AWS_REGION}"
+   aws s3api put-public-access-block --bucket "${TF_STATE_BUCKET}" \
+     --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+   aws s3api put-bucket-versioning --bucket "${TF_STATE_BUCKET}" \
+     --versioning-configuration Status=Enabled
+   aws s3api put-bucket-encryption --bucket "${TF_STATE_BUCKET}" \
+     --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+   ```
+
+3. Back up and migrate the local state:
+
+   ```bash
+   cp infra/terraform.tfstate "../harpy-iac-terraform.tfstate.backup-$(date +%Y%m%d%H%M%S)"
+   terraform -chdir=infra init -migrate-state \
+     -backend-config="bucket=${TF_STATE_BUCKET}" \
+     -backend-config="region=${AWS_REGION}"
+   ```
+
+   Answer `yes` when asked to copy the existing state to the new backend.
+4. Confirm convergence with `terraform -chdir=infra plan` → expected `No changes.`
+5. Remind the user to add the GitHub repository Variable `TF_STATE_BUCKET`, confirm the
+   IAM user used by the GitHub Secrets can access the bucket (`s3:ListBucket`,
+   `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`), and verify the production Secrets
+   hold real values before merging to `main`.
 
 ## Step 1 — Pre-checks
 
@@ -60,7 +110,8 @@ the `plan`.
 3. Run Terraform checks:
    ```bash
    terraform -chdir=infra fmt -check -recursive -no-color
-   terraform -chdir=infra init -input=false -no-color
+   terraform -chdir=infra init -input=false -no-color -reconfigure \
+     -backend-config="bucket=${TF_STATE_BUCKET}" -backend-config="region=${AWS_REGION}"
    terraform -chdir=infra validate -no-color
    ```
    Stop on any non-zero exit.
@@ -85,9 +136,16 @@ values). Required variables (no defaults): `telegram_bot_token`,
 `tuya_base_url`.
 
 If any required `TF_VAR_*` is missing, build a temporary JSON var-file silently from the
-values already recorded in the local state — never print its contents:
+values already recorded in the state — never print its contents. Pull the remote state to
+a temporary file first (after the migration the local `infra/terraform.tfstate` no longer
+exists):
 
-- `infra/terraform.tfstate` → `aws_lambda_function.webhook`
+```bash
+STATEFILE="$(.venv/Scripts/python -c 'import tempfile; print(tempfile.mkstemp(prefix="harpy-iac-", suffix=".tfstate")[1])')"
+terraform -chdir=infra state pull > "${STATEFILE}"
+```
+
+- state → `aws_lambda_function.webhook`
   `instances[0].attributes.environment[0].variables`: `TELEGRAM_BOT_TOKEN`,
   `TUYA_BASE_URL`, `TUYA_CLIENT_ID`, `TUYA_CLIENT_SECRET`, `TUYA_DEVICE_ID`,
   `PARTNER_CHAT_ID`.
@@ -101,9 +159,9 @@ values already recorded in the local state — never print its contents:
 Example generator (prints only the temp path; run from the repo root):
 
 ```bash
-VARFILE=$(.venv/Scripts/python -c "
+VARFILE=$(STATEFILE="${STATEFILE}" .venv/Scripts/python -c "
 import json, os, tempfile
-s = json.load(open('infra/terraform.tfstate', encoding='utf-8'))
+s = json.load(open(os.environ['STATEFILE'], encoding='utf-8'))
 res = {f\"{r['type']}.{r['name']}\": r for r in s['resources']}
 env = res['aws_lambda_function.webhook']['instances'][0]['attributes']['environment'][0]['variables']
 ssm = lambda n: res['aws_ssm_parameter.' + n]['instances'][0]['attributes']['value']
@@ -131,18 +189,18 @@ print(path)
 If a required variable cannot be mapped from the state (e.g., a newly added variable),
 stop and ask the user for it instead of guessing.
 
-Register cleanup right away, e.g. `trap 'rm -f "$VARFILE" "$PLANFILE"' EXIT` (or try/finally),
-so the temp var-file and saved plan are deleted even on failure.
+Register cleanup right away, e.g. `trap 'rm -f "${VARFILE}" "${PLANFILE}" "${STATEFILE}"' EXIT`
+(or try/finally), so the temp state, var-file and saved plan are deleted even on failure.
 
-## Step 3 — Plan and apply
+## Step 3 — Plan and apply (break-glass local deploy only)
 
-1. Generate a saved plan (add `-var-file="$VARFILE"` only when the temp var-file was
+1. Generate a saved plan (add `-var-file="${VARFILE}"` only when the temp var-file was
    created in Step 2):
 
    ```bash
    PLANFILE="$(python -c 'import tempfile; print(tempfile.mkstemp(prefix="harpy-iac-", suffix=".tfplan")[1])')"
-   terraform -chdir=infra plan -input=false -no-color -lock=false \
-     ${VARFILE:+-var-file="$VARFILE"} -out="$PLANFILE"
+   terraform -chdir=infra plan -input=false -no-color \
+     ${VARFILE:+-var-file="${VARFILE}"} -out="${PLANFILE}"
    ```
 
 2. Inspect the diff before applying:
@@ -152,17 +210,18 @@ so the temp var-file and saved plan are deleted even on failure.
      or replaces (`-/+`) persistent/critical resources — `aws_ssm_parameter.*`,
      `aws_sqs_queue.*`, `aws_iam_role`/`aws_iam_role_policy`, `aws_lambda_function_url.webhook`,
      `aws_lambda_permission.*`, `aws_cloudwatch_log_group.webhook` — or shows any other
-     unexpected change (SSM values, SQS settings, IAM policy, Function URL).
+     unexpected change (SSM values, SQS settings, IAM policy, Function URL). A plan that
+     wants to create many resources usually means the S3 backend was not initialized.
    - Never print sensitive values; Terraform redacts sensitive variables automatically.
 
 3. If the plan is safe and expected, apply exactly the saved plan (no `-var-file` needed):
 
    ```bash
-   terraform -chdir=infra apply -input=false -no-color -auto-approve "$PLANFILE"
+   terraform -chdir=infra apply -input=false -no-color -auto-approve "${PLANFILE}"
    ```
 
    Expect `Apply complete!` with only the expected resource(s) changed. Delete the saved
-   plan immediately after apply (`rm -f "$PLANFILE"`).
+   plan immediately after apply (`rm -f "${PLANFILE}"`).
 
 4. Delete the temporary var-file as soon as it is no longer needed (after the post-apply
    `plan` in Step 4), and make sure the cleanup trap leaves no temp files behind. If the
@@ -175,7 +234,7 @@ All checks below must pass for the deploy to be considered healthy:
 1. **Convergence:** run the post-apply plan (same `-var-file` handling as Step 3):
 
    ```bash
-   terraform -chdir=infra plan -input=false -no-color -lock=false ${VARFILE:+-var-file="$VARFILE"}
+   terraform -chdir=infra plan -input=false -no-color ${VARFILE:+-var-file="${VARFILE}"}
    ```
 
    Must end with `No changes. Your infrastructure matches the configuration.`
@@ -191,19 +250,19 @@ All checks below must pass for the deploy to be considered healthy:
 
    Expected: `State: Active`, `LastUpdateStatus: Successful`, `LastModified` updated to the
    deploy time, `Runtime: python3.13`, `Handler: handler.lambda_handler`, and `CodeSha256`
-   equal to `source_code_hash` of `aws_lambda_function.webhook` in
-   `infra/terraform.tfstate`. Read `source_code_hash` from the state JSON with a script
-   that prints only that field — do **not** use `terraform state show` (it would print the
-   Lambda environment variables/secrets).
+   equal to `source_code_hash` of `aws_lambda_function.webhook` in the state. Read
+   `source_code_hash` from the pulled state JSON (`${STATEFILE}`) with a script that prints
+   only that field — do **not** use `terraform state show` (it would print the Lambda
+   environment variables/secrets).
 
 3. **Function URL probes** (side-effect free):
 
    ```bash
    URL=$(terraform -chdir=infra output -raw lambda_function_url)
-   curl -sS "$URL"                                   # GET → 200 {"ok": true}
-   curl -sS -X POST "$URL" -H 'Content-Type: application/json' -d '{}'
+   curl -sS "${URL}"                                   # GET → 200 {"ok": true}
+   curl -sS -X POST "${URL}" -H 'Content-Type: application/json' -d '{}'
                                                      # POST without secret → 403 {"ok": false}
-   curl -sS -X POST "$URL" -H 'Content-Type: application/json' \
+   curl -sS -X POST "${URL}" -H 'Content-Type: application/json' \
      -H 'X-Telegram-Bot-Api-Secret-Token: invalid-healthcheck-token' -d '{}'
                                                      # POST invalid secret → 403 {"ok": false}
    ```
@@ -227,4 +286,5 @@ All checks below must pass for the deploy to be considered healthy:
 5. Confirm completion to the user: steps run, plan summary (`N to add, N to change,
    N to destroy`), resource(s) changed, health results, and the note that probes covered
    only side-effect-free paths (no real Telegram message was sent). Never include secrets,
-   tokens, credentials, `.env` values, state values, or var-file contents in the summary.
+   tokens, credentials, `.env` values, state values, bucket contents, or var-file contents
+   in the summary.
