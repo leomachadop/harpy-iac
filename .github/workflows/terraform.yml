@@ -160,6 +160,24 @@ jobs:
           probe GET 200
           probe POST 403
 
+      # Keep the Telegram "/" command menu in sync with config/telegram_commands.json.
+      # Runs only after a successful apply on main (never on pull requests or plan-only runs).
+      - name: Setup Python for the Telegram command menu
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.plan_only))
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+
+      - name: Register Telegram command menu
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.plan_only))
+        working-directory: .
+        env:
+          # Same secret Terraform writes into the webhook Lambda environment.
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          python -m pip install --quiet -r requirements-dev.txt
+          bash scripts/set_telegram_commands.sh
+
       - name: Remove saved plan
         if: always() && github.event_name != 'pull_request'
         run: rm -f tfplan
