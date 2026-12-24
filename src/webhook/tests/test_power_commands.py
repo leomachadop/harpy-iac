@@ -317,3 +317,21 @@ def test_power_commands_with_caption_are_not_treated_as_commands():
     assert len(harness.sqs.sent) == 1
     assert harness.sqs.sent[0]["QueueUrl"] != TEST_CONTROL_QUEUE_URL
     assert harness.ssm.put_calls == []
+
+
+def test_pccancel_reply_is_distinct_from_pcoff():
+    off = make_deps(users={"111": "admin"}, already_on=True)
+    invoke(off, make_event(make_update(text="/pcoff", from_id=111, chat_id=555)))
+    cancel = make_deps(users={"111": "admin"})
+    invoke(cancel, make_event(make_update(text="/pccancel", from_id=111, chat_id=555)))
+
+    off_text = telegram_text(off)
+    cancel_text = telegram_text(cancel)
+    assert off_text == handler.PC_OFF_SCHEDULED_MESSAGE
+    assert cancel_text == handler.PC_CANCELLED_MESSAGE
+    assert off_text != cancel_text
+    assert off_text.startswith("SHUTTING DOWN the PC")
+    assert "/pccancel" in off_text
+    assert "CANCELLED" in cancel_text
+    assert "stays on" in cancel_text
+    assert "SHUTTING DOWN" not in cancel_text

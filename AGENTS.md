@@ -198,7 +198,20 @@ Files:
      `action: "pc_cancel"` with that `request_id` to the control queue. Cancellation is
      enforced server-side: a late `/power/schedule-off` for a cancelled id is rejected and
      the delayed consumer aborts before `switch_1=false`.
-9. **Power API routes (`POST /power/schedule-off`, `POST /power/cancel-off`)** — the
+   - The `/pcoff` acknowledgement starts with "SHUTTING DOWN the PC" and the
+     `/pccancel` confirmation says "PC shutdown CANCELLED. The PC stays on." so the
+     two are clearly distinct.
+9. **Help command (`/help`, `/ajuda`, `/start`)** — handled in the Lambda for every
+   authorized profile, after profile resolution (unauthorized users are still ignored)
+   and before the power commands and the Tuya wake check (`_ensure_pc_awake`):
+   - Replies directly on Telegram (same topic via `message_thread_id`) with an English
+     command list, without enqueueing to SQS, calling the LLM or touching Tuya.
+   - The `admin` profile gets `/help`, `/stop` (or `/stop all`), `/pcoff` and
+     `/pccancel`; every other profile (`guest`, `casa`, `partner`) gets only `/help`.
+   - Only `message.text` is parsed (captions keep the normal enqueue path), with the
+     same `@botname`, case and whitespace rules as the other commands. Arguments are
+     ignored.
+10. **Power API routes (`POST /power/schedule-off`, `POST /power/cancel-off`)** — the
    `power_watcher` on the host uses these routes; no Tuya credentials on the PC and no
    energy-consumption reading:
    - Authentication is fully separated from the Telegram webhook: `/power/*` accepts only
@@ -225,7 +238,7 @@ Files:
      sets `status: "completed"` and logs structured `power_switch_off_completed`. Tuya/state
      errors are logged and re-raised so SQS retries (idempotent `switch_1=false`). No energy
      consumption reading is implemented.
-10. **Error behaviour** — every exception (SSM, Tuya, Telegram, SQS, env vars) is caught and
+11. **Error behaviour** — every exception (SSM, Tuya, Telegram, SQS, env vars) is caught and
    logged with type + status code; the Telegram route **always returns `200 OK`**, except
    for an invalid/missing secret (`403 Forbidden`). `/power/*` routes return `401`, `400`,
    `404`, `405`, `409`, `500` or `503` as documented above and never return `200` on an

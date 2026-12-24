@@ -10,6 +10,10 @@ Flow: Telegram -> Function URL -> Lambda.
 3. Powers on the PC via the Tuya Cloud API if switch_1 is off (and notifies on Telegram).
 4. Enqueues the versioned payload in SQS.
 
+Admin control commands (``/stop``, ``/pcoff``, ``/pccancel``) and the ``/help``
+(``/ajuda``, ``/start``) command list are answered directly by the Lambda, before
+the Tuya wake check, and are never enqueued.
+
 Privacy: never logs message text, tokens or secrets. Logs contain only
 the exception type and status code.
 """
@@ -67,16 +71,25 @@ STOP_FAILED_MESSAGE = "Could not request stop right now. Please try again."
 STOP_COMMAND_NAMES = frozenset({"/stop", "/cancel"})
 POWER_COMMAND_NAMES = frozenset({"/pcoff", "/pccancel"})
 POWER_ADMIN_ONLY_MESSAGE = "Only the admin profile can control the PC power."
-POWER_USAGE_MESSAGE = "Usage: /pcoff or /pccancel"
+POWER_USAGE_MESSAGE = "Usage: /pcoff to shut down the PC, or /pccancel to cancel a pending shutdown."
 PC_ALREADY_OFF_MESSAGE = "The PC is already offline (the Tuya outlet is off). Nothing was scheduled."
 PC_OFF_SCHEDULED_MESSAGE = (
-    "PC shutdown request accepted. The PC will stop the stack and cut the outlet after "
-    "the delay. Send /pccancel to cancel."
+    "SHUTTING DOWN the PC: the stack will stop and the plug will be cut after the wait. "
+    "To abort, send /pccancel."
 )
 PC_OFF_FAILED_MESSAGE = "Could not request the PC shutdown right now. Please try again."
 PC_CHECK_FAILED_MESSAGE = "Could not check the PC power state right now. Please try again."
-PC_CANCELLED_MESSAGE = "Power-off request cancelled."
-PC_CANCEL_FAILED_MESSAGE = "Could not cancel the power-off request right now. Please try again."
+PC_CANCELLED_MESSAGE = "PC shutdown CANCELLED. The PC stays on."
+PC_CANCEL_FAILED_MESSAGE = "Could not cancel the PC shutdown right now. Please try again."
+HELP_COMMAND_NAMES = frozenset({"/help", "/ajuda", "/start"})
+HELP_ADMIN_MESSAGE = (
+    "Commands:\n"
+    "/help - show this help\n"
+    "/stop (or /stop all) - interrupt the running tasks\n"
+    "/pcoff - shut down the PC and cut its plug (can be cancelled with /pccancel)\n"
+    "/pccancel - cancel a PC shutdown requested with /pcoff"
+)
+HELP_USER_MESSAGE = "Commands:\n/help - show this help"
 MAX_ATTACHMENTS = 10
 IMAGE_MIME_PREFIX = "image/"
 MAX_REPLY_TEXT_CHARS = 800
@@ -309,6 +322,16 @@ def _handle(event: dict[str, Any]) -> dict[str, Any]:
         )
         return _json_response(200, {"ok": True})
 
+    help_command = _parse_slash_command(message.get("text"), HELP_COMMAND_NAMES)
+    if help_command is not None:
+        _handle_help_command(
+            deps,
+            profile=profile,
+            chat_id=chat_id,
+            message_thread_id=message_thread_id,
+        )
+        return _json_response(200, {"ok": True})
+
     power_command = _parse_power_command(message.get("text"))
     if power_command is not None:
         _handle_power_command(
@@ -509,6 +532,19 @@ def _handle_stop_command(
         return
     logger.info("stop_command outcome=enqueued action=stop_all profile=%s", profile)
     _try_send_reply(deps, chat_id, STOP_ALL_REQUESTED_MESSAGE, message_thread_id)
+
+
+def _handle_help_command(
+    deps: Dependencies,
+    *,
+    profile: str,
+    chat_id: int,
+    message_thread_id: int | None,
+) -> None:
+    """``/help`` / ``/ajuda`` / ``/start``: reply with the command list, no LLM, no Tuya."""
+    text = HELP_ADMIN_MESSAGE if profile == "admin" else HELP_USER_MESSAGE
+    _try_send_reply(deps, chat_id, text, message_thread_id)
+    logger.info("help_command outcome=replied profile=%s", profile)
 
 
 def _handle_power_command(

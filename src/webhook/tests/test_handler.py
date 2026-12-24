@@ -1051,7 +1051,7 @@ def test_stop_caption_with_photo_is_not_treated_as_a_command():
     assert harness.tuya.ensure_calls == 1
 
 
-@pytest.mark.parametrize("text", ["/stopwatch", "please /stop", "/help"])
+@pytest.mark.parametrize("text", ["/stopwatch", "please /stop", "/helpful"])
 def test_non_stop_slash_text_keeps_normal_enqueue(text):
     harness = make_deps(users={"111": "admin"})
 
@@ -1062,6 +1062,126 @@ def test_non_stop_slash_text_keeps_normal_enqueue(text):
     assert harness.sqs.sent[0]["QueueUrl"] == TEST_QUEUE_URL
     assert json.loads(harness.sqs.sent[0]["MessageBody"])["text"] == text
     assert harness.tuya.ensure_calls == 1
+
+
+# --- Help command (/help, /ajuda, /start) -> direct reply ---
+
+
+def _telegram_reply(harness, index=-1):
+    request = harness.urlopen.requests[index]
+    return json.loads(request.data.decode("utf-8"))
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["/help", "/ajuda", "/start", "/help@harpy_leo_bot", "  /HELP  "],
+)
+def test_help_replies_directly_without_enqueue_or_tuya(text):
+    harness = make_deps(users={"111": "admin"}, group_profiles={"-100999": "admin"})
+
+    response = invoke(
+        harness,
+        make_event(
+            make_update(
+                text=text,
+                from_id=111,
+                chat_id=-100999,
+                chat_type="supergroup",
+                message_overrides={"message_thread_id": 77},
+            )
+        ),
+    )
+
+    assert response["statusCode"] == 200
+    assert harness.sqs.sent == []
+    assert harness.tuya.ensure_calls == 0
+    assert harness.tuya.switch_calls == 0
+    assert len(harness.urlopen.requests) == 1
+    reply = _telegram_reply(harness)
+    assert reply["text"] == handler.HELP_ADMIN_MESSAGE
+    assert reply["message_thread_id"] == 77
+    for command in ("/help", "/stop", "/pcoff", "/pccancel"):
+        assert command in reply["text"]
+    for command in ("/new", "/reset", "/compact"):
+        assert command not in reply["text"]
+
+
+@pytest.mark.parametrize(
+    ("users", "from_id", "chat_id", "chat_type", "group_profiles"),
+    [
+        ({"222": "guest"}, 222, 555, "private", None),
+        ({"333": "casa"}, 333, 556, "private", None),
+        ({"222": "guest"}, 222, -100888, "supergroup", None),
+    ],
+)
+def test_help_for_non_admin_profile_uses_user_text(
+    users, from_id, chat_id, chat_type, group_profiles
+):
+    harness = make_deps(users=users, group_profiles=group_profiles)
+
+    response = invoke(
+        harness,
+        make_event(
+            make_update(text="/help", from_id=from_id, chat_id=chat_id, chat_type=chat_type)
+        ),
+    )
+
+    assert response["statusCode"] == 200
+    assert harness.sqs.sent == []
+    assert harness.tuya.ensure_calls == 0
+    assert harness.tuya.switch_calls == 0
+    reply = _telegram_reply(harness)
+    assert reply["text"] == handler.HELP_USER_MESSAGE
+    assert "/help" in reply["text"]
+    for command in ("/stop", "/pcoff", "/pccancel", "/new", "/reset", "/compact"):
+        assert command not in reply["text"]
+
+
+def test_help_partner_profile_uses_user_text():
+    harness = make_deps(users={"111": "admin"}, partner_chat_id=444)
+
+    response = invoke(
+        harness, make_event(make_update(text="/help", from_id=444, chat_id=444))
+    )
+
+    assert response["statusCode"] == 200
+    assert harness.sqs.sent == []
+    assert harness.tuya.ensure_calls == 0
+    assert _telegram_reply(harness)["text"] == handler.HELP_USER_MESSAGE
+
+
+def test_help_caption_keeps_normal_enqueue():
+    harness = make_deps(users={"111": "admin"})
+    update = make_update(
+        text=None,
+        from_id=111,
+        message_overrides={
+            "caption": "/help",
+            "photo": [{"file_id": "photo-1", "width": 10, "height": 10, "file_size": 100}],
+        },
+    )
+
+    response = invoke(harness, make_event(update))
+
+    assert response["statusCode"] == 200
+    assert len(harness.sqs.sent) == 1
+    assert harness.sqs.sent[0]["QueueUrl"] == TEST_QUEUE_URL
+    payload = json.loads(harness.sqs.sent[0]["MessageBody"])
+    assert payload["text"] == "/help"
+    assert payload["attachments"][0]["file_id"] == "photo-1"
+    assert harness.tuya.ensure_calls == 1
+
+
+def test_help_from_unauthorized_user_is_ignored():
+    harness = make_deps(users={"111": "admin"})
+
+    response = invoke(harness, make_event(make_update(text="/help", from_id=999)))
+
+    assert response["statusCode"] == 200
+    assert harness.sqs.sent == []
+    assert harness.urlopen.requests == []
+    assert harness.tuya.ensure_calls == 0
+    assert harness.tuya.switch_calls == 0
 
 
 def test_stop_without_control_queue_url_replies_failure_and_does_not_enqueue():
