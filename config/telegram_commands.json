@@ -1,0 +1,26 @@
+{
+  "default": [
+    {
+      "command": "help",
+      "description": "Show available commands"
+    }
+  ],
+  "admin": [
+    {
+      "command": "help",
+      "description": "Show available commands"
+    },
+    {
+      "command": "stop",
+      "description": "Interrupt running tasks"
+    },
+    {
+      "command": "pcoff",
+      "description": "Shut down the PC and cut its plug"
+    },
+    {
+      "command": "pccancel",
+      "description": "Cancel a pending PC shutdown"
+    }
+  ]
+}

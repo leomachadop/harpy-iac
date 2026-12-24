@@ -23,6 +23,8 @@ The webhook Lambda also handles the admin commands `/stop`, `/pcoff` and `/pccan
 | [`infra/`](infra/) | Terraform code: Lambdas, Function URL, SQS queues, SSM parameters and IAM roles |
 | [`src/webhook/`](src/webhook/) | Python code for the webhook and power consumer Lambdas (standard library + `boto3`) |
 | [`src/webhook/tests/`](src/webhook/tests/) | Unit tests |
+| [`scripts/`](scripts/) | `set_telegram_commands.sh`: registers the Telegram `/` command menu (`setMyCommands`) |
+| [`config/telegram_commands.json`](config/telegram_commands.json) | Command lists shown in the Telegram `/` menu |
 | [`.github/workflows/terraform.yml`](.github/workflows/terraform.yml) | CI/CD workflow: tests and plan on PRs, apply on merge to `main` |
 | [AGENTS.md](AGENTS.md) | Full reference: architecture, contracts, operations and conventions |
 
@@ -72,6 +74,13 @@ curl -sS -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
 
 Send the bot a message from an allowed user to check that everything works.
 
+The Telegram `/` command menu is registered automatically after each apply on `main`. To register it by hand (for example after changing [`config/telegram_commands.json`](config/telegram_commands.json) or the admin users in the allowlist):
+
+```bash
+bash scripts/set_telegram_commands.sh            # apply and verify with getMyCommands
+bash scripts/set_telegram_commands.sh --dry-run  # show the planned calls only
+```
+
 ## Everyday tasks
 
 **Allow or remove a user.** Edit the allowlist in SSM; the Lambda picks up the change within a minute, with no redeploy:
@@ -109,7 +118,7 @@ The tests use fakes and never touch the network, AWS or Telegram.
 [`.github/workflows/terraform.yml`](.github/workflows/terraform.yml) runs:
 
 - **Pull request to `main`:** unit tests on Python 3.15, `terraform fmt -check -recursive`, `terraform init` with the S3 backend, `validate` and a read-only `plan` against the remote state. PRs never apply.
-- **Merge or push to `main`:** the same checks, then `terraform plan -out=tfplan`, `terraform apply -auto-approve tfplan`, and a post-apply health check (`GET` Function URL → `200`, `POST` without the secret → `403`).
+- **Merge or push to `main`:** the same checks, then `terraform plan -out=tfplan`, `terraform apply -auto-approve tfplan`, a post-apply health check (`GET` Function URL → `200`, `POST` without the secret → `403`), and the Telegram command menu registration (`scripts/set_telegram_commands.sh`).
 - **Manual run (`workflow_dispatch`):** same as a push to `main`; enable `plan_only` to stop after the plan.
 
 Runs are serialized, so a PR plan never overlaps a `main` apply. The GitHub Variables and Secrets it uses are listed in [AGENTS.md](AGENTS.md#repository-variables-and-secrets-leomachadopharpy-iac).
