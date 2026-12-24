@@ -68,7 +68,7 @@ def test_invalid_config_is_rejected(tmp_path: Path, data: Any):
 def test_admin_ids_single_and_multiple():
     raw = json.dumps({"300": "guest", "200": "admin", "100": "admin", "400": "partner"})
     assert stc.admin_chat_ids_from_allowlist(raw) == [100, 200]
-    assert stc.admin_chat_ids_from_allowlist(json.dumps({"144894390": "admin"})) == [144894390]
+    assert stc.admin_chat_ids_from_allowlist(json.dumps({"12345678": "admin"})) == [12345678]
 
 
 @pytest.mark.parametrize(
