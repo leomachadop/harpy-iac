@@ -67,6 +67,12 @@ src/webhook/
   power_store.py                  # /harpy-bot/power-state JSON helpers (SSM)
   power_consumer.py               # delayed switch_1=false consumer Lambda entrypoint
   tests/                          # unit tests (pytest) with fakes, no network/AWS
+config/
+  telegram_commands.json          # Telegram "/" command menu: "default" list and "admin" list
+scripts/
+  set_telegram_commands.sh        # wrapper: registers the Telegram command menu (setMyCommands)
+  set_telegram_commands.py        # reads admin ids from SSM, calls setMyCommands, verifies with getMyCommands
+  tests/                          # unit tests for the command menu script
 .github/workflows/terraform.yml   # CI/CD: pytest, fmt, validate, plan on PRs; plan + apply on push to main / workflow_dispatch
 ```
 
@@ -637,7 +643,8 @@ cancelled. The `Terraform` job waits for `Pytest` (`needs: pytest`).
    - **Push to `main` (merge):** `terraform plan -out=tfplan`, then
      `terraform apply -auto-approve tfplan` (automatic, no manual approval), then a
      post-apply health check: `GET` Function URL → `200` and `POST` without secret → `403`
-     (side-effect free, retried up to 5 times).
+     (side-effect free, retried up to 5 times), then the Telegram command menu registration
+     (`scripts/set_telegram_commands.sh`, see [Telegram command menu](#telegram-command-menu)).
    - **`workflow_dispatch`:** same as push to `main`; with the optional `plan_only`
      input set to `true`, only the saved plan runs (no apply, no health check).
    - On push/`workflow_dispatch`, a missing `TF_STATE_BUCKET` fails the job with an
@@ -698,6 +705,55 @@ with placeholders.
 > Before the first automated apply, every Secret must hold the real production value —
 > especially `TELEGRAM_WEBHOOK_SECRET`, which has no `ignore_changes`: a divergent value
 > would make Telegram updates fail with `403` until `setWebhook` is called again.
+
+## Telegram command menu
+
+The "/" menu in Telegram clients only shows commands registered with the Bot API
+`setMyCommands` (or BotFather `/setcommands`); the webhook Lambda answering a command does
+not register it. The registration is versioned in this repository:
+
+- [`config/telegram_commands.json`](config/telegram_commands.json) holds the lists:
+  - `default` (scope `{"type": "default"}`, everyone): `help` - "Show available commands".
+  - `admin` (scope `{"type": "chat", "chat_id": <admin>}`, each admin private chat, and scope
+    `{"type": "chat_member", "chat_id": <group>, "user_id": <admin>}` for each admin in each
+    known group): `help`, `stop`, `pcoff` and `pccancel` with English descriptions.
+  - optional `group_chat_ids`: extra group/supergroup chat ids (negative integers) for the
+    `chat_member` scopes; default `[]`.
+- [`scripts/set_telegram_commands.sh`](scripts/set_telegram_commands.sh) runs
+  [`scripts/set_telegram_commands.py`](scripts/set_telegram_commands.py), which:
+  1. reads the admin chat ids from the same SSM allowlist the Lambda uses
+     (`/<project>/allowed-users`, default `/harpy-bot/allowed-users`; override with
+     `ALLOWED_USERS_PARAM`): every user id whose profile is `admin`. In a private chat the
+     chat id equals `from.id`;
+  2. collects the group chat ids: every key of the SSM supergroup routing map the Lambda
+     uses (`/<project>/group-profiles`, default `/harpy-bot/group-profiles`; override with
+     `GROUP_PROFILES_PARAM`; a missing parameter means no groups), plus `PARTNER_CHAT_ID`
+     when it is negative (a group id; the partner private chat is positive and is skipped),
+     read from the environment or else from the webhook Lambda environment, plus the
+     optional `group_chat_ids` config list and the optional comma-separated
+     `TELEGRAM_COMMAND_GROUP_CHAT_IDS` environment variable;
+  3. gets the bot token from `TELEGRAM_BOT_TOKEN` when set (CI passes the GitHub secret that
+     Terraform writes into the Lambda environment), otherwise from the `TELEGRAM_BOT_TOKEN`
+     environment variable of the webhook Lambda `<project>-webhook`;
+  4. calls `setMyCommands` for the default scope, for each admin private chat, and for each
+     admin in each group (`chat_member`), so the admin also sees the full list inside groups
+     and forum topics, where the private-chat scope does not apply;
+  5. reads every scope back with `getMyCommands` and exits non-zero on any mismatch.
+
+The token is never printed. `--dry-run` prints the planned calls without contacting
+Telegram; `--verify-only` only compares with `getMyCommands`. The script is idempotent.
+
+```bash
+bash scripts/set_telegram_commands.sh
+```
+
+The `Terraform` workflow runs it after a successful apply and health check on `main`
+(push to `main`, or `workflow_dispatch` without `plan_only`); it never runs on pull
+requests. Required permissions for the AWS credentials: `ssm:GetParameter` on the
+allowlist and the group-profiles map (and `lambda:GetFunctionConfiguration` on the webhook
+Lambda when `TELEGRAM_BOT_TOKEN` or `PARTNER_CHAT_ID` is not set). Other members of a group
+keep the default list. Re-run the script after changing the admin users in the allowlist or
+the groups in the group-profiles map outside a deploy.
 
 ## Operations — next steps
 
