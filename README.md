@@ -14,7 +14,7 @@ Telegram ──► Lambda Function URL ──► harpy-bot-webhook
                                                                           └─► harpy-bot-power-consumer ──► Tuya switch off
 ```
 
-The webhook Lambda also handles the admin commands `/stop`, `/pcoff` and `/pccancel`, and exposes two `/power/*` routes that the PC's power watcher calls to schedule or cancel the delayed power cut. It accepts text, captions, photos, image documents and supported document attachments (`.md`, `.markdown`, `.txt`, `.csv`, `.json`, `.pdf`, `.docx`, `.xlsx`, `.xls`, `.pptx`); only attachment metadata is forwarded and the Lambda never downloads files. [AGENTS.md](AGENTS.md) has the full diagram and every rule.
+The webhook Lambda also handles the admin commands `/stop`, `/pcoff` and `/pccancel`, plus `/help` (`/ajuda`, `/start`) for every authorized profile, and exposes two `/power/*` routes that the PC's power watcher calls to schedule or cancel the delayed power cut. It accepts text, captions, photos, image documents and supported document attachments (`.md`, `.markdown`, `.txt`, `.csv`, `.json`, `.pdf`, `.docx`, `.xlsx`, `.xls`, `.pptx`); only attachment metadata is forwarded and the Lambda never downloads files. [AGENTS.md](AGENTS.md) has the full diagram and every rule.
 
 ## Repository layout
 
