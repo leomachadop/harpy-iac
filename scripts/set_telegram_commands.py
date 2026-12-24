@@ -6,13 +6,22 @@ setMyCommands (or BotFather /setcommands). This script keeps that registration
 versioned in the repository:
 
 - scope "default": the commands every user sees (config key "default");
-- scope "chat" for each admin private chat: the full admin list (config key "admin").
+- scope "chat" for each admin private chat: the full admin list (config key "admin");
+- scope "chat_member" (chat_id = group, user_id = admin) for each admin in each known
+  group/supergroup, so the admin also sees the full list inside groups and forum topics,
+  where the private-chat scope does not apply.
 
 Sources (the same ones the webhook Lambda uses):
 - Admin chat ids: the SSM allowlist (/<project>/allowed-users, JSON
   {"<from.id>": "<profile>"}), every key whose profile is "admin". In a private
   chat the chat id equals from.id. Override the parameter name with
   ALLOWED_USERS_PARAM.
+- Group chat ids: the SSM supergroup routing map (/<project>/group-profiles, JSON
+  {"<chat_id>": "<profile>"}), every key; plus PARTNER_CHAT_ID when it is a group id
+  (negative); plus the optional "group_chat_ids" list in the config file and the
+  optional comma-separated TELEGRAM_COMMAND_GROUP_CHAT_IDS environment variable.
+  Override the parameter name with GROUP_PROFILES_PARAM. A missing parameter means
+  no groups.
 - Bot token: TELEGRAM_BOT_TOKEN from the environment when set (CI passes the
   GitHub secret that Terraform writes into the Lambda environment). Otherwise it
   is read from the TELEGRAM_BOT_TOKEN environment variable of the webhook Lambda
@@ -48,6 +57,7 @@ HTTP_TIMEOUT_SECONDS = 20
 
 _COMMAND_RE = re.compile(r"^[a-z0-9_]{1,32}$")
 _USER_ID_RE = re.compile(r"^[0-9]+$")
+_CHAT_ID_RE = re.compile(r"^-?[0-9]+$")
 
 
 class CommandMenuError(Exception):
@@ -57,7 +67,7 @@ class CommandMenuError(Exception):
 # --------------------------------------------------------------------------- config
 
 
-def load_command_config(path: Path = CONFIG_PATH) -> dict[str, list[dict[str, str]]]:
+def load_command_config(path: Path = CONFIG_PATH) -> dict[str, Any]:
     """Load and validate the command lists from the JSON config file."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -86,6 +96,8 @@ def load_command_config(path: Path = CONFIG_PATH) -> dict[str, list[dict[str, st
                 )
             cleaned.append({"command": command, "description": description})
         config[key] = cleaned
+    if "group_chat_ids" in data:
+        config["group_chat_ids"] = data["group_chat_ids"]
     return config
 
 
@@ -109,15 +121,72 @@ def admin_chat_ids_from_allowlist(raw: str) -> list[int]:
     return sorted(ids)
 
 
+def _parse_group_id(value: Any, source: str) -> int:
+    key = str(value).strip()
+    if isinstance(value, bool) or not _CHAT_ID_RE.fullmatch(key):
+        raise CommandMenuError(f"{source}: group chat id is not an integer")
+    chat_id = int(key)
+    if chat_id >= 0:
+        raise CommandMenuError(f"{source}: group chat ids must be negative")
+    return chat_id
+
+
+def group_chat_ids_from_group_profiles(raw: str | None) -> list[int]:
+    """Return the group/supergroup chat ids mapped in the SSM group-profiles parameter."""
+    if raw is None or not raw.strip():
+        return []
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise CommandMenuError("group profiles parameter is not valid JSON") from None
+    if not isinstance(data, dict):
+        raise CommandMenuError("group profiles parameter must be a JSON object")
+    return sorted({_parse_group_id(chat_id, "group profiles parameter") for chat_id in data})
+
+
+def optional_group_chat_ids(config_values: Any, env_value: str | None) -> list[int]:
+    """Return extra group ids from the config "group_chat_ids" list and the env list."""
+    ids: set[int] = set()
+    if config_values is not None:
+        if not isinstance(config_values, list):
+            raise CommandMenuError("command config 'group_chat_ids' must be a list")
+        for value in config_values:
+            ids.add(_parse_group_id(value, "command config 'group_chat_ids'"))
+    for part in (env_value or "").split(","):
+        if part.strip():
+            ids.add(_parse_group_id(part, "TELEGRAM_COMMAND_GROUP_CHAT_IDS"))
+    return sorted(ids)
+
+
+def partner_group_chat_id(value: str | None) -> list[int]:
+    """PARTNER_CHAT_ID only counts as a group when it is negative (private chats are positive)."""
+    text = (value or "").strip()
+    if not text or not _CHAT_ID_RE.fullmatch(text):
+        return []
+    chat_id = int(text)
+    return [chat_id] if chat_id < 0 else []
+
+
 def build_scopes(
-    config: dict[str, list[dict[str, str]]], admin_chat_ids: list[int]
+    config: dict[str, list[dict[str, str]]],
+    admin_chat_ids: list[int],
+    group_chat_ids: list[int] | None = None,
 ) -> list[tuple[str, dict[str, Any], list[dict[str, str]]]]:
-    """Return (label, scope, commands) for the default scope and each admin chat."""
+    """Return (label, scope, commands) for default, each admin chat and each admin in each group."""
     scopes: list[tuple[str, dict[str, Any], list[dict[str, str]]]] = [
         ("default", {"type": "default"}, config["default"])
     ]
     for chat_id in admin_chat_ids:
         scopes.append((f"admin chat {chat_id}", {"type": "chat", "chat_id": chat_id}, config["admin"]))
+    for group_id in sorted(set(group_chat_ids or [])):
+        for admin_id in admin_chat_ids:
+            scopes.append(
+                (
+                    f"admin {admin_id} in group {group_id}",
+                    {"type": "chat_member", "chat_id": group_id, "user_id": admin_id},
+                    config["admin"],
+                )
+            )
     return scopes
 
 
@@ -153,6 +222,10 @@ def allowed_users_parameter_name() -> str:
     return os.environ.get("ALLOWED_USERS_PARAM", "").strip() or f"/{project_name()}/allowed-users"
 
 
+def group_profiles_parameter_name() -> str:
+    return os.environ.get("GROUP_PROFILES_PARAM", "").strip() or f"/{project_name()}/group-profiles"
+
+
 def webhook_function_name() -> str:
     return os.environ.get("WEBHOOK_FUNCTION_NAME", "").strip() or f"{project_name()}-webhook"
 
@@ -168,6 +241,30 @@ def read_allowed_users(ssm_client: Any, parameter_name: str) -> str:
         raise CommandMenuError(
             f"cannot read SSM parameter {parameter_name}: {type(exc).__name__}"
         ) from None
+
+
+def read_group_profiles(ssm_client: Any, parameter_name: str) -> str | None:
+    """Return the raw group-profiles value, or None when the parameter does not exist."""
+    try:
+        return ssm_client.get_parameter(Name=parameter_name)["Parameter"]["Value"]
+    except Exception as exc:
+        if type(exc).__name__ == "ParameterNotFound":
+            return None
+        raise CommandMenuError(
+            f"cannot read SSM parameter {parameter_name}: {type(exc).__name__}"
+        ) from None
+
+
+def resolve_partner_chat_id(lambda_client_factory: Callable[[], Any]) -> str:
+    """PARTNER_CHAT_ID from the environment, else from the webhook Lambda environment."""
+    if "PARTNER_CHAT_ID" in os.environ:
+        return os.environ["PARTNER_CHAT_ID"].strip()
+    try:
+        response = lambda_client_factory().get_function_configuration(FunctionName=webhook_function_name())
+        return str(response.get("Environment", {}).get("Variables", {}).get("PARTNER_CHAT_ID", "")).strip()
+    except Exception:
+        # Optional source: without permission to read the Lambda, rely on the other group sources.
+        return ""
 
 
 def resolve_bot_token(lambda_client_factory: Callable[[], Any]) -> tuple[str, str]:
@@ -285,15 +382,30 @@ def main(argv: list[str] | None = None) -> int:
         region = aws_region()
         raw = read_allowed_users(boto3.client("ssm", region_name=region), parameter_name)
         admin_ids = admin_chat_ids_from_allowlist(raw)
-        scopes = build_scopes(config, admin_ids)
         print(f"Admin chat ids from SSM {parameter_name}: {', '.join(str(i) for i in admin_ids)}")
+
+        group_param = group_profiles_parameter_name()
+        ssm_groups = group_chat_ids_from_group_profiles(
+            read_group_profiles(boto3.client("ssm", region_name=region), group_param)
+        )
+        lambda_factory = lambda: boto3.client("lambda", region_name=region)
+        partner_groups = partner_group_chat_id(resolve_partner_chat_id(lambda_factory))
+        extra_groups = optional_group_chat_ids(
+            config.get("group_chat_ids"), os.environ.get("TELEGRAM_COMMAND_GROUP_CHAT_IDS")
+        )
+        group_ids = sorted(set(ssm_groups) | set(partner_groups) | set(extra_groups))
+        print(
+            f"Group chat ids (SSM {group_param}, PARTNER_CHAT_ID, optional lists): "
+            + (", ".join(str(i) for i in group_ids) or "none")
+        )
+        scopes = build_scopes(config, admin_ids, group_ids)
 
         if args.dry_run:
             for label, scope, commands in scopes:
                 print(f"would setMyCommands [{label}] scope={json.dumps(scope)}: {format_commands(commands)}")
             return 0
 
-        token, source = resolve_bot_token(lambda: boto3.client("lambda", region_name=region))
+        token, source = resolve_bot_token(lambda_factory)
         print(f"Bot token source: {source}")
         api_base = os.environ.get("TELEGRAM_API_BASE", "").strip() or DEFAULT_API_BASE
         telegram = TelegramClient(token, api_base)

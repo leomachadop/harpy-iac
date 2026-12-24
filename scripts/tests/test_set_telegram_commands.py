@@ -189,3 +189,92 @@ def test_telegram_errors_never_include_token(monkeypatch: pytest.MonkeyPatch):
         stc.TelegramClient(token).call("getMe", {})
     assert token not in str(excinfo.value)
     assert "Unauthorized" in str(excinfo.value)
+
+
+def test_group_ids_from_group_profiles():
+    assert stc.group_chat_ids_from_group_profiles(json.dumps({"-100222": "casa", "-100111": "admin"})) == [-100222, -100111]
+    assert stc.group_chat_ids_from_group_profiles("{}") == []
+    assert stc.group_chat_ids_from_group_profiles(None) == []
+
+
+@pytest.mark.parametrize("raw", ["not json", "[]", json.dumps({"123": "admin"}), json.dumps({"abc": "admin"})])
+def test_group_ids_invalid_group_profiles(raw: str):
+    with pytest.raises(stc.CommandMenuError):
+        stc.group_chat_ids_from_group_profiles(raw)
+
+
+def test_optional_group_ids_from_config_and_env():
+    assert stc.optional_group_chat_ids([-100333, "-100444"], "-100444, -100555") == [-100555, -100444, -100333]
+    assert stc.optional_group_chat_ids(None, None) == []
+    assert stc.optional_group_chat_ids([], "") == []
+    with pytest.raises(stc.CommandMenuError):
+        stc.optional_group_chat_ids("nope", None)
+    with pytest.raises(stc.CommandMenuError):
+        stc.optional_group_chat_ids(None, "12345")
+
+
+def test_partner_chat_id_counts_only_when_group():
+    assert stc.partner_group_chat_id("-100777") == [-100777]
+    assert stc.partner_group_chat_id("777") == []
+    assert stc.partner_group_chat_id("") == []
+    assert stc.partner_group_chat_id(None) == []
+
+
+def test_build_scopes_adds_chat_member_for_each_admin_and_group():
+    config = stc.load_command_config(CONFIG_PATH)
+    scopes = stc.build_scopes(config, [11, 22], [-100999, -100888])
+    assert [scope for _, scope, _ in scopes] == [
+        {"type": "default"},
+        {"type": "chat", "chat_id": 11},
+        {"type": "chat", "chat_id": 22},
+        {"type": "chat_member", "chat_id": -100999, "user_id": 11},
+        {"type": "chat_member", "chat_id": -100999, "user_id": 22},
+        {"type": "chat_member", "chat_id": -100888, "user_id": 11},
+        {"type": "chat_member", "chat_id": -100888, "user_id": 22},
+    ]
+    assert all(commands == config["admin"] for _, scope, commands in scopes[1:])
+
+
+def test_sync_sets_and_verifies_chat_member_scopes():
+    config = stc.load_command_config(CONFIG_PATH)
+    scopes = stc.build_scopes(config, [11], [-100999])
+    telegram = FakeTelegram()
+    assert stc.sync_command_menu(telegram, scopes, out=lambda _: None)
+    member_scope = {"type": "chat_member", "chat_id": -100999, "user_id": 11}
+    assert ("setMyCommands", {"commands": config["admin"], "scope": member_scope}) in telegram.calls
+    assert ("getMyCommands", {"scope": member_scope}) in telegram.calls
+
+
+def test_missing_group_profiles_parameter_means_no_groups():
+    class ParameterNotFound(Exception):
+        pass
+
+    class FakeSsm:
+        def get_parameter(self, Name: str) -> dict[str, Any]:
+            raise ParameterNotFound(Name)
+
+    assert stc.read_group_profiles(FakeSsm(), "/harpy-bot/group-profiles") is None
+
+
+def test_partner_chat_id_from_environment(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PARTNER_CHAT_ID", "-100123")
+
+    def fail() -> Any:
+        raise AssertionError("Lambda must not be called when PARTNER_CHAT_ID is in the environment")
+
+    assert stc.resolve_partner_chat_id(fail) == "-100123"
+
+
+def test_partner_chat_id_from_lambda_environment(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("PARTNER_CHAT_ID", raising=False)
+
+    class FakeLambda:
+        def get_function_configuration(self, FunctionName: str) -> dict[str, Any]:
+            return {"Environment": {"Variables": {"PARTNER_CHAT_ID": "456"}}}
+
+    class BrokenLambda:
+        def get_function_configuration(self, FunctionName: str) -> dict[str, Any]:
+            raise RuntimeError("AccessDenied")
+
+    assert stc.resolve_partner_chat_id(FakeLambda) == "456"
+    assert stc.resolve_partner_chat_id(BrokenLambda) == ""

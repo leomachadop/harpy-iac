@@ -714,19 +714,31 @@ not register it. The registration is versioned in this repository:
 
 - [`config/telegram_commands.json`](config/telegram_commands.json) holds the lists:
   - `default` (scope `{"type": "default"}`, everyone): `help` - "Show available commands".
-  - `admin` (scope `{"type": "chat", "chat_id": <admin>}`, each admin private chat): `help`,
-    `stop`, `pcoff` and `pccancel` with English descriptions.
+  - `admin` (scope `{"type": "chat", "chat_id": <admin>}`, each admin private chat, and scope
+    `{"type": "chat_member", "chat_id": <group>, "user_id": <admin>}` for each admin in each
+    known group): `help`, `stop`, `pcoff` and `pccancel` with English descriptions.
+  - optional `group_chat_ids`: extra group/supergroup chat ids (negative integers) for the
+    `chat_member` scopes; default `[]`.
 - [`scripts/set_telegram_commands.sh`](scripts/set_telegram_commands.sh) runs
   [`scripts/set_telegram_commands.py`](scripts/set_telegram_commands.py), which:
   1. reads the admin chat ids from the same SSM allowlist the Lambda uses
      (`/<project>/allowed-users`, default `/harpy-bot/allowed-users`; override with
      `ALLOWED_USERS_PARAM`): every user id whose profile is `admin`. In a private chat the
      chat id equals `from.id`;
-  2. gets the bot token from `TELEGRAM_BOT_TOKEN` when set (CI passes the GitHub secret that
+  2. collects the group chat ids: every key of the SSM supergroup routing map the Lambda
+     uses (`/<project>/group-profiles`, default `/harpy-bot/group-profiles`; override with
+     `GROUP_PROFILES_PARAM`; a missing parameter means no groups), plus `PARTNER_CHAT_ID`
+     when it is negative (a group id; the partner private chat is positive and is skipped),
+     read from the environment or else from the webhook Lambda environment, plus the
+     optional `group_chat_ids` config list and the optional comma-separated
+     `TELEGRAM_COMMAND_GROUP_CHAT_IDS` environment variable;
+  3. gets the bot token from `TELEGRAM_BOT_TOKEN` when set (CI passes the GitHub secret that
      Terraform writes into the Lambda environment), otherwise from the `TELEGRAM_BOT_TOKEN`
      environment variable of the webhook Lambda `<project>-webhook`;
-  3. calls `setMyCommands` for the default scope and for each admin chat;
-  4. reads every scope back with `getMyCommands` and exits non-zero on any mismatch.
+  4. calls `setMyCommands` for the default scope, for each admin private chat, and for each
+     admin in each group (`chat_member`), so the admin also sees the full list inside groups
+     and forum topics, where the private-chat scope does not apply;
+  5. reads every scope back with `getMyCommands` and exits non-zero on any mismatch.
 
 The token is never printed. `--dry-run` prints the planned calls without contacting
 Telegram; `--verify-only` only compares with `getMyCommands`. The script is idempotent.
@@ -738,10 +750,10 @@ bash scripts/set_telegram_commands.sh
 The `Terraform` workflow runs it after a successful apply and health check on `main`
 (push to `main`, or `workflow_dispatch` without `plan_only`); it never runs on pull
 requests. Required permissions for the AWS credentials: `ssm:GetParameter` on the
-allowlist (and `lambda:GetFunctionConfiguration` on the webhook Lambda only when
-`TELEGRAM_BOT_TOKEN` is not set). Group and forum chats keep the default list; only the
-admin private chats get the full list. Re-run the script after changing the admin users
-in the allowlist outside a deploy.
+allowlist and the group-profiles map (and `lambda:GetFunctionConfiguration` on the webhook
+Lambda when `TELEGRAM_BOT_TOKEN` or `PARTNER_CHAT_ID` is not set). Other members of a group
+keep the default list. Re-run the script after changing the admin users in the allowlist or
+the groups in the group-profiles map outside a deploy.
 
 ## Operations — next steps
 

@@ -22,5 +22,6 @@
       "command": "pccancel",
       "description": "Cancel a pending PC shutdown"
     }
-  ]
+  ],
+  "group_chat_ids": []
 }

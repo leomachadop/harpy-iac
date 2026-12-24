@@ -74,7 +74,7 @@ curl -sS -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
 
 Send the bot a message from an allowed user to check that everything works.
 
-The Telegram `/` command menu is registered automatically after each apply on `main`. To register it by hand (for example after changing [`config/telegram_commands.json`](config/telegram_commands.json) or the admin users in the allowlist):
+The Telegram `/` command menu is registered automatically after each apply on `main`. To register it by hand (for example after changing [`config/telegram_commands.json`](config/telegram_commands.json), the admin users in the allowlist or the groups in the group-profiles map). The admin also gets the full list inside known groups and forum topics:
 
 ```bash
 bash scripts/set_telegram_commands.sh            # apply and verify with getMyCommands
