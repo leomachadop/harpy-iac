@@ -330,8 +330,8 @@ def test_pccancel_reply_is_distinct_from_pcoff():
     assert off_text == handler.PC_OFF_SCHEDULED_MESSAGE
     assert cancel_text == handler.PC_CANCELLED_MESSAGE
     assert off_text != cancel_text
-    assert off_text.startswith("DESLIGANDO o PC")
+    assert off_text.startswith("SHUTTING DOWN the PC")
     assert "/pccancel" in off_text
-    assert "CANCELADO" in cancel_text
-    assert "continua ligado" in cancel_text
-    assert "DESLIGANDO" not in cancel_text
+    assert "CANCELLED" in cancel_text
+    assert "stays on" in cancel_text
+    assert "SHUTTING DOWN" not in cancel_text

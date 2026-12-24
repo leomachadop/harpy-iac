@@ -64,32 +64,32 @@ POWER_SCHEDULE_OFF_PATH = "/power/schedule-off"
 POWER_CANCEL_OFF_PATH = "/power/cancel-off"
 TELEGRAM_TIMEOUT_SECONDS = 5
 POWER_ON_MESSAGE = "Turning the PC on, please wait about 30 seconds."
-STOP_ALL_REQUESTED_MESSAGE = "Pedido de parada enviado para todas as tarefas em execução."
-STOP_ALL_REJECTED_MESSAGE = "Só o perfil admin pode parar todas as tarefas em execução."
-STOP_USAGE_MESSAGE = "Use /stop ou /stop all (ou /cancel [all])."
-STOP_FAILED_MESSAGE = "Não consegui pedir a parada agora. Tente de novo."
+STOP_ALL_REQUESTED_MESSAGE = "Stop requested for all running tasks."
+STOP_ALL_REJECTED_MESSAGE = "Only the admin profile can stop all running tasks."
+STOP_USAGE_MESSAGE = "Usage: /stop [all] (or /cancel [all])"
+STOP_FAILED_MESSAGE = "Could not request stop right now. Please try again."
 STOP_COMMAND_NAMES = frozenset({"/stop", "/cancel"})
 POWER_COMMAND_NAMES = frozenset({"/pcoff", "/pccancel"})
-POWER_ADMIN_ONLY_MESSAGE = "Só o perfil admin pode controlar a energia do PC."
-POWER_USAGE_MESSAGE = "Use /pcoff para desligar o PC ou /pccancel para cancelar o desligamento."
-PC_ALREADY_OFF_MESSAGE = "O PC já está desligado (a tomada Tuya está desligada). Nada foi agendado."
+POWER_ADMIN_ONLY_MESSAGE = "Only the admin profile can control the PC power."
+POWER_USAGE_MESSAGE = "Usage: /pcoff to shut down the PC, or /pccancel to cancel a pending shutdown."
+PC_ALREADY_OFF_MESSAGE = "The PC is already offline (the Tuya outlet is off). Nothing was scheduled."
 PC_OFF_SCHEDULED_MESSAGE = (
-    "DESLIGANDO o PC: a stack vai parar e a tomada será cortada após a espera. "
-    "Para abortar, envie /pccancel."
+    "SHUTTING DOWN the PC: the stack will stop and the plug will be cut after the wait. "
+    "To abort, send /pccancel."
 )
-PC_OFF_FAILED_MESSAGE = "Não consegui pedir o desligamento do PC agora. Tente de novo."
-PC_CHECK_FAILED_MESSAGE = "Não consegui verificar se o PC está ligado agora. Tente de novo."
-PC_CANCELLED_MESSAGE = "Desligamento do PC CANCELADO. O PC continua ligado."
-PC_CANCEL_FAILED_MESSAGE = "Não consegui cancelar o desligamento do PC agora. Tente de novo."
+PC_OFF_FAILED_MESSAGE = "Could not request the PC shutdown right now. Please try again."
+PC_CHECK_FAILED_MESSAGE = "Could not check the PC power state right now. Please try again."
+PC_CANCELLED_MESSAGE = "PC shutdown CANCELLED. The PC stays on."
+PC_CANCEL_FAILED_MESSAGE = "Could not cancel the PC shutdown right now. Please try again."
 HELP_COMMAND_NAMES = frozenset({"/help", "/ajuda", "/start"})
 HELP_ADMIN_MESSAGE = (
-    "Comandos:\n"
-    "/help - mostra esta ajuda\n"
-    "/stop (ou /stop all) - interrompe as tarefas em execução\n"
-    "/pcoff - desliga o PC e a tomada (dá pra cancelar com /pccancel)\n"
-    "/pccancel - cancela um desligamento pedido com /pcoff"
+    "Commands:\n"
+    "/help - show this help\n"
+    "/stop (or /stop all) - interrupt the running tasks\n"
+    "/pcoff - shut down the PC and cut its plug (can be cancelled with /pccancel)\n"
+    "/pccancel - cancel a PC shutdown requested with /pcoff"
 )
-HELP_USER_MESSAGE = "Comandos:\n/help - mostra esta ajuda"
+HELP_USER_MESSAGE = "Commands:\n/help - show this help"
 MAX_ATTACHMENTS = 10
 IMAGE_MIME_PREFIX = "image/"
 MAX_REPLY_TEXT_CHARS = 800

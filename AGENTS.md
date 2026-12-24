@@ -198,14 +198,13 @@ Files:
      `action: "pc_cancel"` with that `request_id` to the control queue. Cancellation is
      enforced server-side: a late `/power/schedule-off` for a cancelled id is rejected and
      the delayed consumer aborts before `switch_1=false`.
-   - User-facing replies for `/stop`, `/pcoff` and `/pccancel` are in pt-BR; the
-     `/pcoff` acknowledgement starts with "DESLIGANDO o PC" and the `/pccancel`
-     confirmation says "Desligamento do PC CANCELADO. O PC continua ligado." so the
+   - The `/pcoff` acknowledgement starts with "SHUTTING DOWN the PC" and the
+     `/pccancel` confirmation says "PC shutdown CANCELLED. The PC stays on." so the
      two are clearly distinct.
 9. **Help command (`/help`, `/ajuda`, `/start`)** — handled in the Lambda for every
    authorized profile, after profile resolution (unauthorized users are still ignored)
    and before the power commands and the Tuya wake check (`_ensure_pc_awake`):
-   - Replies directly on Telegram (same topic via `message_thread_id`) with a pt-BR
+   - Replies directly on Telegram (same topic via `message_thread_id`) with an English
      command list, without enqueueing to SQS, calling the LLM or touching Tuya.
    - The `admin` profile gets `/help`, `/stop` (or `/stop all`), `/pcoff` and
      `/pccancel`; every other profile (`guest`, `casa`, `partner`) gets only `/help`.
