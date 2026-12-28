@@ -151,7 +151,7 @@ Files:
    Files larger than 20 MB are still enqueued with their `file_size` so the worker can
    inform the user. The Lambda never downloads files or inspects their bytes.
    Stickers, unsupported documents (`.zip`, `.exe`, `.dmg`, legacy `.doc`, ...)
-   without text, `edited_message`, `callback_query`,
+   without text, `edited_message`,
    `channel_post`, etc. → immediate `200 OK`, no side effects (an unsupported document
    sent with a caption still enqueues the caption, without the file). Malformed messages (missing
    integer `from.id`, `chat.id`, `chat.type` or `message_id`, or a `message_thread_id`
@@ -197,8 +197,7 @@ Files:
      failure marks the state `cancelled` and replies failure. It replies with a single
      acknowledgement message (`PC_OFF_SCHEDULED_MESSAGE`); the worker must not send a
      duplicate success reply for `pc_off` (it only reports real failures). Only `/pcoff`
-     with no arguments is accepted. (No inline button: `callback_query` is not enabled in
-     the webhook; `allowed_updates` is `["message"]`.)
+     with no arguments is accepted. (Power commands do not use inline buttons.)
    - `/pccancel` reads `active_request_id` from the state (or generates a control UUID when
      no state is stored), writes `status: "cancelled"` + `cancelled_at` and sends
      `action: "pc_cancel"` with that `request_id` to the control queue. Cancellation is
@@ -286,6 +285,28 @@ Files:
 | `raw_update` | Complete Telegram update object. |
 | `attachments` | Optional list of inbound photo/document metadata (omitted when absent). Photos: `kind: "photo"`, `file_id`, optional `file_unique_id`, `width`, `height`, `file_size`. Documents: `kind: "document"`, `file_id`, optional `mime_type`, `file_unique_id`, `file_name` (sanitized: control characters and `[` `]` replaced by spaces, whitespace collapsed, capped at 200 chars), `file_size`, plus `category` (`image`, `text` or `office`) and `extension` (lowercased, with dot, when the file name has one). `v` stays `1` and `kind` stays `document`, so the contract is backward compatible. |
 | `reply_to` | Optional one-level reply context (omitted when absent/ignored). `message_id`, `from_is_bot` (from `from.is_bot`, `false` when `from` is absent), `source` (`quote`, `text`, `caption`, or `media` for media without text), `text` (selected `message.quote.text` first, then replied `text`/`caption`, capped at 800 chars with `…`), and optional `media` indicator (`[foto]`, `[documento: name.md]`, `[áudio: name]`, `[voz]`, …). Never follows nested `reply_to_message`; ignores `external_reply`, `forum_topic_created` and contentless service/anchor messages. |
+
+### Inline button callbacks
+
+Authorized `callback_query` updates are forwarded to the same SQS queue as `v: 1`
+payloads. The Lambda authorizes `callback_query.from.id` (the user who clicked), not
+the sender of the original message, and resolves the profile from
+`callback_query.message.chat` using the same rules as for messages. It preserves the
+forum topic in `message_thread_id` and wakes the PC in the same way. The payload has
+empty `text`, the original `raw_update`, and:
+
+```json
+"callback_query": {
+  "id": "<callback query id>",
+  "data": "<button data>",
+  "message_id": 789
+}
+```
+
+Malformed callbacks, callbacks without an associated message (such as inline-mode
+callbacks), unsupported chat types and unauthorized clicks are ignored without
+waking the PC or enqueueing anything. The worker (harpy-bot-agent v2.7.0 or later)
+performs the remaining mission, topic and owner authorization checks.
 
 ### Control queue payload (`v = 1`, `harpy-bot-control-queue`)
 
@@ -763,14 +784,16 @@ SQS, SSM, IAM and CloudWatch Logs, a Tuya project (Western America) and a Telegr
 1. **Fill in the real Secrets** (`gh secret set ...`) and apply the infrastructure
    (`terraform -chdir=infra apply` with AWS credentials from an IAM user allowed to create
    Lambda, Function URL, SQS, SSM, IAM and CloudWatch Logs).
-2. **Register the Telegram webhook** with the Function URL and the same `secret_token`:
+2. **Register the Telegram webhook** with the Function URL and the same `secret_token`.
+   Deployments do not register or change the Telegram webhook; rerun this manual step
+   after the Lambda supporting any new update type has been deployed:
 
    ```bash
    FUNCTION_URL=$(terraform -chdir=infra output -raw lambda_function_url)
 
    curl -sS -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
      -H "Content-Type: application/json" \
-     -d "{\"url\":\"${FUNCTION_URL}\",\"secret_token\":\"<TELEGRAM_WEBHOOK_SECRET>\",\"allowed_updates\":[\"message\"]}"
+     -d "{\"url\":\"${FUNCTION_URL}\",\"secret_token\":\"<TELEGRAM_WEBHOOK_SECRET>\",\"allowed_updates\":[\"message\",\"callback_query\"]}"
 
    curl -sS "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo"
    ```

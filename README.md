@@ -69,10 +69,12 @@ FUNCTION_URL=$(terraform -chdir=infra output -raw lambda_function_url)
 
 curl -sS -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
   -H "Content-Type: application/json" \
-  -d "{\"url\":\"${FUNCTION_URL}\",\"secret_token\":\"<TELEGRAM_WEBHOOK_SECRET>\",\"allowed_updates\":[\"message\"]}"
+  -d "{\"url\":\"${FUNCTION_URL}\",\"secret_token\":\"<TELEGRAM_WEBHOOK_SECRET>\",\"allowed_updates\":[\"message\",\"callback_query\"]}"
 ```
 
 Send the bot a message from an allowed user to check that everything works.
+
+Deploying the infrastructure does not update the Telegram webhook subscription. After deploying a Lambda that supports a new update type, rerun the `setWebhook` command above manually and check `allowed_updates` with `getWebhookInfo` without exposing the bot token. Inline button clicks require the worker version that supports `callback_query` (harpy-bot-agent v2.7.0 or later); these clicks use the same sender allowlist and chat/profile routing as messages.
 
 The Telegram `/` command menu is registered automatically after each apply on `main`. To register it by hand (for example after changing [`config/telegram_commands.json`](config/telegram_commands.json), the admin users in the allowlist or the groups in the group-profiles map). The admin also gets the full list inside known groups and forum topics:
 
