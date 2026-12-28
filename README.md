@@ -23,8 +23,9 @@ The webhook Lambda also handles the admin commands `/stop`, `/pcoff` and `/pccan
 | [`infra/`](infra/) | Terraform code: Lambdas, Function URL, SQS queues, SSM parameters and IAM roles |
 | [`src/webhook/`](src/webhook/) | Python code for the webhook and power consumer Lambdas (standard library + `boto3`) |
 | [`src/webhook/tests/`](src/webhook/tests/) | Unit tests |
-| [`scripts/`](scripts/) | `set_telegram_commands.sh`: registers the Telegram `/` command menu (`setMyCommands`) |
+| [`scripts/`](scripts/) | `set_telegram_webhook.sh`: registers the Telegram webhook (`setWebhook`); `set_telegram_commands.sh`: registers the Telegram `/` command menu (`setMyCommands`) |
 | [`config/telegram_commands.json`](config/telegram_commands.json) | Command lists shown in the Telegram `/` menu |
+| [`config/telegram_webhook.json`](config/telegram_webhook.json) | Update types delivered to the Telegram webhook |
 | [`.github/workflows/terraform.yml`](.github/workflows/terraform.yml) | CI/CD workflow: tests and plan on PRs, apply on merge to `main` |
 | [AGENTS.md](AGENTS.md) | Full reference: architecture, contracts, operations and conventions |
 
@@ -62,19 +63,28 @@ terraform -chdir=infra apply
 
 Merging to `main` also deploys automatically through GitHub Actions (see [CI](#ci)); use the local commands for the first deploy or as a break-glass path.
 
-Finally, point the Telegram webhook at the Function URL (`secret_token` must match `TF_VAR_telegram_webhook_secret`):
+The Telegram webhook is registered automatically after each successful apply and health
+check on `main`. To change the subscribed update types, edit
+[`config/telegram_webhook.json`](config/telegram_webhook.json) and merge to `main`; it
+currently subscribes to `message` and `callback_query`. The deployment reads the Lambda
+Function URL from Terraform output and the webhook secret from SSM, sets the webhook on
+Telegram, and verifies the result with `getWebhookInfo`. Pending updates are preserved.
+A failure makes the deployment fail. Pull requests and plan-only runs do not change the
+webhook.
+
+For a first local deploy or a break-glass local deploy, after `terraform apply` run:
 
 ```bash
-FUNCTION_URL=$(terraform -chdir=infra output -raw lambda_function_url)
-
-curl -sS -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
-  -H "Content-Type: application/json" \
-  -d "{\"url\":\"${FUNCTION_URL}\",\"secret_token\":\"<TELEGRAM_WEBHOOK_SECRET>\",\"allowed_updates\":[\"message\",\"callback_query\"]}"
+bash scripts/set_telegram_webhook.sh                # apply and verify with getWebhookInfo
+bash scripts/set_telegram_webhook.sh --dry-run      # show the planned subscription only
+bash scripts/set_telegram_webhook.sh --verify-only  # check the current subscription only
 ```
 
 Send the bot a message from an allowed user to check that everything works.
 
-Deploying the infrastructure does not update the Telegram webhook subscription. After deploying a Lambda that supports a new update type, rerun the `setWebhook` command above manually and check `allowed_updates` with `getWebhookInfo` without exposing the bot token. Inline button clicks require the worker version that supports `callback_query` (harpy-bot-agent v2.7.0 or later); these clicks use the same sender allowlist and chat/profile routing as messages.
+Inline button clicks require the worker version that supports `callback_query`
+(harpy-bot-agent v2.7.0 or later); these clicks use the same sender allowlist and
+chat/profile routing as messages.
 
 The Telegram `/` command menu is registered automatically after each apply on `main`. To register it by hand (for example after changing [`config/telegram_commands.json`](config/telegram_commands.json), the admin users in the allowlist or the groups in the group-profiles map). The admin also gets the full list inside known groups and forum topics:
 
@@ -120,7 +130,7 @@ The tests use fakes and never touch the network, AWS or Telegram.
 [`.github/workflows/terraform.yml`](.github/workflows/terraform.yml) runs:
 
 - **Pull request to `main`:** unit tests on Python 3.15, `terraform fmt -check -recursive`, `terraform init` with the S3 backend, `validate` and a read-only `plan` against the remote state. PRs never apply.
-- **Merge or push to `main`:** the same checks, then `terraform plan -out=tfplan`, `terraform apply -auto-approve tfplan`, a post-apply health check (`GET` Function URL → `200`, `POST` without the secret → `403`), and the Telegram command menu registration (`scripts/set_telegram_commands.sh`).
+- **Merge or push to `main`:** the same checks, then `terraform plan -out=tfplan`, `terraform apply -auto-approve tfplan`, a post-apply health check (`GET` Function URL → `200`, `POST` without the secret → `403`), the Telegram webhook registration (`scripts/set_telegram_webhook.sh`), and the Telegram command menu registration (`scripts/set_telegram_commands.sh`).
 - **Manual run (`workflow_dispatch`):** same as a push to `main`; enable `plan_only` to stop after the plan.
 
 Runs are serialized, so a PR plan never overlaps a `main` apply. The GitHub Variables and Secrets it uses are listed in [AGENTS.md](AGENTS.md#repository-variables-and-secrets-leomachadopharpy-iac).

@@ -305,15 +305,3 @@ def test_normal_message_payload_is_unchanged():
         "text": "hello",
         "raw_update": original,
     }
-
-
-@pytest.mark.parametrize("name", ["README.md", "AGENTS.md"])
-def test_documented_webhook_subscribes_to_messages_and_callbacks(name):
-    root = Path(__file__).resolve().parents[3]
-    content = (root / name).read_text(encoding="utf-8")
-    lines = [line for line in content.splitlines() if "secret_token" in line and "allowed_updates" in line]
-    assert len(lines) == 1
-    assert 'allowed_updates' in lines[0]
-    normalized = lines[0].replace('\\"', '"')
-    fragment = normalized.split('"allowed_updates":', 1)[1].split("]", 1)[0] + "]"
-    assert json.loads(fragment) == ["message", "callback_query"]

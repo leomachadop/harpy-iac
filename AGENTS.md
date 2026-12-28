@@ -69,10 +69,13 @@ src/webhook/
   tests/                          # unit tests (pytest) with fakes, no network/AWS
 config/
   telegram_commands.json          # Telegram "/" command menu: "default" list and "admin" list
+  telegram_webhook.json           # Telegram webhook subscription: allowed_updates
 scripts/
   set_telegram_commands.sh        # wrapper: registers the Telegram command menu (setMyCommands)
   set_telegram_commands.py        # reads admin ids from SSM, calls setMyCommands, verifies with getMyCommands
-  tests/                          # unit tests for the command menu script
+  set_telegram_webhook.sh         # wrapper: registers the Telegram webhook (setWebhook)
+  set_telegram_webhook.py         # reads Terraform outputs and SSM, calls setWebhook, verifies with getWebhookInfo
+  tests/                          # unit tests for the deployment scripts
 .github/workflows/terraform.yml   # CI/CD: pytest, fmt, validate, plan on PRs; plan + apply on push to main / workflow_dispatch
 ```
 
@@ -197,7 +200,7 @@ Files:
      failure marks the state `cancelled` and replies failure. It replies with a single
      acknowledgement message (`PC_OFF_SCHEDULED_MESSAGE`); the worker must not send a
      duplicate success reply for `pc_off` (it only reports real failures). Only `/pcoff`
-     with no arguments is accepted. (Power commands do not use inline buttons.)
+     with no arguments is accepted. (Power commands do not use inline buttons. Mission notifications sent by harpy-bot-agent v2.7.0 or later use inline buttons; their clicks arrive as `callback_query` updates, which the webhook subscribes to through `config/telegram_webhook.json`.)
    - `/pccancel` reads `active_request_id` from the state (or generates a control UUID when
      no state is stored), writes `status: "cancelled"` + `cancelled_at` and sends
      `action: "pc_cancel"` with that `request_id` to the control queue. Cancellation is
@@ -664,7 +667,9 @@ cancelled. The `Terraform` job waits for `Pytest` (`needs: pytest`).
    - **Push to `main` (merge):** `terraform plan -out=tfplan`, then
      `terraform apply -auto-approve tfplan` (automatic, no manual approval), then a
      post-apply health check: `GET` Function URL → `200` and `POST` without secret → `403`
-     (side-effect free, retried up to 5 times), then the Telegram command menu registration
+     (side-effect free, retried up to 5 times), then the Telegram webhook registration
+     (`scripts/set_telegram_webhook.sh`, see [Telegram webhook](#telegram-webhook)), then
+     the Telegram command menu registration
      (`scripts/set_telegram_commands.sh`, see [Telegram command menu](#telegram-command-menu)).
    - **`workflow_dispatch`:** same as push to `main`; with the optional `plan_only`
      input set to `true`, only the saved plan runs (no apply, no health check).
@@ -725,7 +730,46 @@ with placeholders.
 >
 > Before the first automated apply, every Secret must hold the real production value —
 > especially `TELEGRAM_WEBHOOK_SECRET`, which has no `ignore_changes`: a divergent value
-> would make Telegram updates fail with `403` until `setWebhook` is called again.
+> would make Telegram updates fail with `403` until the deployment synchronizes the
+> webhook again (see [Telegram webhook](#telegram-webhook)).
+
+## Telegram webhook
+
+[`config/telegram_webhook.json`](config/telegram_webhook.json) declares the webhook
+subscription: `"allowed_updates": ["message", "callback_query"]`. Change that file
+through a PR to change the subscription; do not change the webhook by hand for normal
+deploys.
+
+[`scripts/set_telegram_webhook.sh`](scripts/set_telegram_webhook.sh) runs
+[`scripts/set_telegram_webhook.py`](scripts/set_telegram_webhook.py), which:
+
+1. reads the `lambda_function_url`, `lambda_function_name`,
+   `webhook_secret_parameter_name` and `aws_region` outputs from the initialized
+   Terraform backend in `infra/`;
+2. gets the bot token the same way as the command menu: from `TELEGRAM_BOT_TOKEN` when
+   set (CI passes the GitHub secret that Terraform writes into the Lambda environment),
+   otherwise from the webhook Lambda environment;
+3. reads and decrypts the webhook secret from SSM
+   (`/<project>/telegram-webhook-secret`, default `/harpy-bot/telegram-webhook-secret`),
+   the same SecureString the Lambda uses;
+4. calls `setWebhook`, preserving the existing `max_connections` and pending updates;
+5. reads the subscription back with `getWebhookInfo` and exits non-zero if `url` or
+   `allowed_updates` differ, or if any request fails.
+
+The script calls `setWebhook` on every run so that a rotated secret is also applied;
+Telegram does not return the secret in `getWebhookInfo`. The token and webhook secret
+are never printed. This post-apply step adds nothing to Terraform state.
+`--dry-run` prints the planned subscription without contacting Telegram or reading the
+secret; `--verify-only` only compares with `getWebhookInfo`.
+
+The `Terraform` workflow runs it after a successful apply and health check on `main`
+(push to `main`, or `workflow_dispatch` without `plan_only`); it never runs on pull
+requests. Required permissions for the AWS credentials: read access to the Terraform
+state, `ssm:GetParameter` on the webhook secret parameter and `kms:Decrypt` for its
+encryption key, plus `lambda:GetFunctionConfiguration` on the webhook Lambda only when
+`TELEGRAM_BOT_TOKEN` is not set. Terraform already reads and decrypts this SSM parameter
+when managing it, and the deployment IAM user is managed outside this repository, so no
+Lambda IAM policy changes are needed.
 
 ## Telegram command menu
 
@@ -784,18 +828,14 @@ SQS, SSM, IAM and CloudWatch Logs, a Tuya project (Western America) and a Telegr
 1. **Fill in the real Secrets** (`gh secret set ...`) and apply the infrastructure
    (`terraform -chdir=infra apply` with AWS credentials from an IAM user allowed to create
    Lambda, Function URL, SQS, SSM, IAM and CloudWatch Logs).
-2. **Register the Telegram webhook** with the Function URL and the same `secret_token`.
-   Deployments do not register or change the Telegram webhook; rerun this manual step
-   after the Lambda supporting any new update type has been deployed:
+2. **Register the Telegram webhook**. The `Terraform` workflow does this automatically
+   after every successful apply and health check on `main`, using
+   [`config/telegram_webhook.json`](config/telegram_webhook.json) (see
+   [Telegram webhook](#telegram-webhook)). Only for a first local deploy or a break-glass
+   local deploy, run the same script after applying:
 
    ```bash
-   FUNCTION_URL=$(terraform -chdir=infra output -raw lambda_function_url)
-
-   curl -sS -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
-     -H "Content-Type: application/json" \
-     -d "{\"url\":\"${FUNCTION_URL}\",\"secret_token\":\"<TELEGRAM_WEBHOOK_SECRET>\",\"allowed_updates\":[\"message\",\"callback_query\"]}"
-
-   curl -sS "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo"
+   bash scripts/set_telegram_webhook.sh
    ```
 
 3. **Update allowed users** via `aws ssm put-parameter --overwrite` (see "Dynamic
