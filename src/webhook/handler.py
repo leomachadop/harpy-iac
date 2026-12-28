@@ -7,6 +7,7 @@ Flow: Telegram -> Function URL -> Lambda.
    .txt, .csv and .json, and office documents such as .pdf, .docx, .xlsx, .xls and
    .pptx) from users in the SSM allowlist. Files are never downloaded by the Lambda;
    only attachment metadata is forwarded.
+   Authorized inline-button callback_query updates are also forwarded.
 3. Powers on the PC via the Tuya Cloud API if switch_1 is off (and notifies on Telegram).
 4. Enqueues the versioned payload in SQS.
 
@@ -269,6 +270,9 @@ def _handle(event: dict[str, Any]) -> dict[str, Any]:
     if update is None:
         return _json_response(200, {"ok": True})
 
+    if "callback_query" in update:
+        return _handle_callback_query(deps, update)
+
     message = update.get("message")
     if not isinstance(message, dict):
         return _json_response(200, {"ok": True})
@@ -376,6 +380,99 @@ def _handle(event: dict[str, Any]) -> dict[str, Any]:
         _log_failure("sqs_send_message", exc)
 
     return _json_response(200, {"ok": True})
+
+
+def _handle_callback_query(deps: Dependencies, update: dict[str, Any]) -> dict[str, Any]:
+    """Authorize and forward an inline-button click using the clicking user."""
+    ignored = _json_response(200, {"ok": True})
+
+    def malformed() -> dict[str, Any]:
+        logger.info("ignored_malformed_callback_query")
+        return ignored
+
+    callback = update.get("callback_query")
+    if not isinstance(callback, dict) or "message" in update:
+        return malformed()
+
+    callback_id = callback.get("id")
+    data = callback.get("data")
+    # The original message was usually sent by the bot; authorize the user who clicked.
+    from_id = _extract_from_id(callback)
+    message = callback.get("message")
+    if (
+        not isinstance(callback_id, str)
+        or not callback_id.strip()
+        or not isinstance(data, str)
+        or not data.strip()
+        or from_id is None
+        or from_id <= 0
+        or len(str(from_id)) > 64
+        or not isinstance(message, dict)
+    ):
+        return malformed()
+    try:
+        data_bytes = data.encode("utf-8")
+        callback_id.encode("utf-8")
+    except UnicodeEncodeError:
+        return malformed()
+    if len(data_bytes) > 64:
+        return malformed()
+
+    chat = message.get("chat")
+    chat_id = chat.get("id") if isinstance(chat, dict) else None
+    chat_type = chat.get("type") if isinstance(chat, dict) else None
+    message_id = message.get("message_id")
+    if (
+        not _is_int(chat_id)
+        or not isinstance(chat_type, str)
+        or chat_type not in ("private", "group", "supergroup")
+        or not _is_int(message_id)
+        or message_id <= 0
+        or "inline_message_id" in callback
+    ):
+        return malformed()
+
+    thread_id_valid, message_thread_id = _extract_message_thread_id(message)
+    if not thread_id_valid:
+        return malformed()
+
+    try:
+        profile = deps.users_store.resolve_profile(from_id, chat_type, chat_id)
+    except Exception as exc:  # noqa: BLE001
+        _log_failure("load_allowed_users", exc)
+        return ignored
+
+    if not isinstance(profile, str) or profile not in ("admin", "guest", "casa", "partner"):
+        logger.info("ignored_unauthorized_user")
+        return ignored
+
+    _ensure_pc_awake(deps, chat_id, message_thread_id)
+
+    payload = {
+        "v": PAYLOAD_VERSION,
+        "profile": profile,
+        "chat_id": chat_id,
+        "chat_type": chat_type,
+        "from_id": from_id,
+        "message_id": message_id,
+        "message_thread_id": message_thread_id,
+        "text": "",
+        "raw_update": update,
+        "callback_query": {
+            "id": callback_id,
+            "data": data,
+            "message_id": message_id,
+        },
+    }
+    try:
+        deps.sqs_client.send_message(
+            QueueUrl=deps.queue_url,
+            MessageBody=json.dumps(payload, ensure_ascii=False),
+        )
+        logger.info("callback_query_enqueued")
+    except Exception as exc:  # noqa: BLE001
+        _log_failure("sqs_send_message", exc)
+    return ignored
 
 
 def _ensure_pc_awake(
