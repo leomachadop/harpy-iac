@@ -1,0 +1,3 @@
+{
+  "allowed_updates": ["message", "callback_query"]
+}

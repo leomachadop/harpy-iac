@@ -9,7 +9,7 @@ Production deploys of `harpy-iac` are **CI-driven**: when a change lands on `mai
 or push), `.github/workflows/terraform.yml` runs `pytest`, `terraform fmt/init/validate`,
 `terraform plan -out=tfplan` and `terraform apply -auto-approve tfplan` against the S3
 remote state, then a post-apply health check (`GET` Function URL → `200`, `POST` without
-secret → `403`). `workflow_dispatch` re-runs the same flow manually (`plan_only: true`
+secret → `403`), followed by synchronization of the Telegram webhook and command menu. `workflow_dispatch` re-runs the same flow manually (`plan_only: true`
 plans without applying). PRs to `main` only plan and never apply.
 
 Use the local steps below only for:
@@ -268,6 +268,11 @@ All checks below must pass for the deploy to be considered healthy:
    ```
 
    Do not send a valid-secret POST or any real Telegram message.
+
+   After these probes succeed, a local deploy must synchronize the Telegram webhook with
+   `bash scripts/set_telegram_webhook.sh` and the command menu with
+   `bash scripts/set_telegram_commands.sh`. CI runs both automatically. A failure stops
+   the deployment.
 
 4. **CloudWatch Logs** (group `/aws/lambda/harpy-bot-webhook`, region `sa-east-1`): inspect
    the most recent streams/events and confirm there are no new `ERROR`, exception, or
